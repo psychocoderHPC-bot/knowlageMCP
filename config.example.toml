@@ -96,13 +96,13 @@ checkpoint_max_items = 3
 effective_vote_min_group = 5
 
 # Review queue leases, per-session mentor budget, starvation prevention, and
-# optional capability routing.
+# soft capability routing (enabled by default; 0 disables the session budget).
 [review]
 lease_seconds = 600
 max_attempts = 3
 mentor_items_per_session = 20
 starvation_every = 10
-capability_routing = false
+capability_routing = true
 
 # Search backend selection and deterministic memory-v2 retrieval settings.
 [retrieval]

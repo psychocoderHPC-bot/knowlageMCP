@@ -337,8 +337,8 @@ SKIP_BUILD=1 ./scripts/check.sh
 ```
 
 The quality corpus and measured baseline live in
-[docs/testing.md](docs/testing.md). The current tree has 691 collected tests
-(524 unit, 60 integration, 40 security, 10 quality, 7 skill distribution, 50
+[docs/testing.md](docs/testing.md). The current tree has 712 collected tests
+(545 unit, 60 integration, 40 security, 10 quality, 7 skill distribution, 50
 acceptance); all 50 acceptance tests pass and `./scripts/check.sh` exits 0. See
 [docs/testing.md](docs/testing.md) for the layer inventory and validation
 commands.

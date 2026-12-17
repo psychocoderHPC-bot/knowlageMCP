@@ -125,9 +125,9 @@ they use an injectable clock so tests can advance time without sleeping.
 |---|---|---|
 | `lease_seconds` | `600` | A review job lease expires after this many seconds; the item becomes available again. |
 | `max_attempts` | `3` | A job with this many failed or inconclusive attempts is parked as `exhausted`, preventing retry loops on broken items. Operators can requeue it with an audited reason. |
-| `mentor_items_per_session` | `20` | Review items one mentor session may handle; beyond it `review_next` reports the queue empty for that session (`BUDGET_EXCEEDED`). |
+| `mentor_items_per_session` | `20` | Maximum number of distinct review items one session may lease. When the session has reached the limit, `review_next` reports the queue empty for that session (returns no job). Renewing an existing lease does not consume the budget. `0` disables the per-session cap. |
 | `starvation_every` | `10` | Reserve one eligible lease in every N for the oldest waiting item. `0` disables the reservation. Must not be negative. |
-| `capability_routing` | `false` | Soft-deprioritize jobs whose required capabilities do not match a mentor's declared scopes. Required capabilities come from `requires:*` tags and backend, compiler, or host scope values; declared capabilities come from approved mentor-request scopes. Soft routing only, so a lone reviewer can still lease the item. |
+| `capability_routing` | `true` | Soft-deprioritize jobs whose required capabilities do not match a mentor's declared scopes. Required capabilities come from `requires:*` tags and backend, compiler, or host scope values; declared capabilities come from the current approved mentor-request scopes while the mentor grant is live. Enabled by default; set `false` to disable routing. Soft routing only, so a lone reviewer can still lease the item. |
 
 ## [retrieval]
 

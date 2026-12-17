@@ -85,6 +85,23 @@ Keep a Changelog and the project uses Semantic Versioning.
 
 ### Fixed
 
+- `review_next` renewal now evaluates the held lease against the current
+  namespace, kind, tag, and scope filters plus live capability compatibility.
+  A non-matching lease is requeued before another candidate is selected, so a
+  reconnecting session advances the queue and never holds two leases. Expired
+  leases reopen without an attempt penalty, and `capability:cuda` declarations
+  match both `requires:cuda` tags and `backend:cuda` scope requirements while
+  expired or revoked mentor grants contribute no capabilities.
+- Stale `submit_review` calls against a displaced or reopened unclaimed review
+  job return `REVIEW_INELIGIBLE` without consuming attempts. A soft-incompatible
+  held lease renews in place when no compatible alternative is eligible, so
+  repeated same-filter calls keep the same `lease_id`. Capability declarations
+  come from the current approved mentor-request scopes while the grant is live,
+  so narrowed re-approvals drop earlier capabilities. Capability routing is now
+  enabled by default, and `review.mentor_items_per_session` is enforced as a
+  per-session distinct-item budget. Renewing a matching or soft-fallback lease
+  is checked before the cap, while a non-matching held lease is requeued before
+  budget evaluation.
 - Legacy schema-version-1 JSONL imports apply the live and supplied deletion
   ledger inside the import transaction, so forgotten objects stay unimported
   and do not populate derived identifiers; admin import forwards the ledger for
@@ -119,7 +136,7 @@ Keep a Changelog and the project uses Semantic Versioning.
 ### Validation
 
 - The acceptance suite passes 50/50 on the current tree, and the full suite has
-  691 tests (524 unit, 60 integration, 40 security, 10 quality, 7 skill
+  712 tests (545 unit, 60 integration, 40 security, 10 quality, 7 skill
   distribution, 50 acceptance). `./scripts/check.sh` exits 0, including build
   and wheel smoke checks.
 

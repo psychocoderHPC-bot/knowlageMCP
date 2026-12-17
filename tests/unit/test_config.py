@@ -47,6 +47,8 @@ def test_defaults_match_spec(tmp_config: Config) -> None:
     assert tmp_config.limits.search_default_results == 5
     assert tmp_config.limits.search_max_results == 10
     assert tmp_config.review.lease_seconds == 600
+    assert tmp_config.review.capability_routing is True
+    assert tmp_config.review.mentor_items_per_session == 20
     assert tmp_config.retrieval.backend == "fts5"
     assert tmp_config.integrations.enabled is False
     assert tmp_config.integrations.embedding.provider == "none"
