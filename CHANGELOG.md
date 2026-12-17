@@ -8,6 +8,121 @@ SPDX-License-Identifier: ISC
 All notable changes to this project are documented here. The format follows
 Keep a Changelog and the project uses Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Memory v2 protocol surface: `memory_v2` capability, 20 feature flags from
+  protocol discovery, config-derived limits, package skill and mentor digests,
+  and the startup instruction block. `GET /v1/protocol` exposes the same
+  discovery payload while `/v1/health` keeps its existing keys.
+- Ten new MCP tools alongside the original 15 canonical names:
+  `search_compact`, `changes_since`, `capture_checkpoint`, `save_task_note`,
+  `get_task_notes`, `find_related`, `record_feedback`, `get_topic`,
+  `review_consolidate`, and `get_memory_stats`. All transports share the single
+  typed dispatcher.
+- Immediate and verified `get_context` modes with compact results, watermark
+  issuance, bounded pagination, pending-correction warnings, and topic
+  restricting. Legacy calls without `mode` keep the published-only bundle.
+- Schema migration 4 (current `MAX_VERSION = 4`): metadata, revision policy,
+  discovery, change events and cursors, task notes, feedback, topics and
+  revision links, summary lines and sources, outbox, aggregate counters,
+  revision corroborations, quarantine records, page snapshots, derived entry
+  identifiers, extended idempotency records, supplemental columns/view/indexes,
+  and consistency triggers. Existing migrations 1 through 3 are unchanged.
+- Deterministic memory-v2 ranking with applicability matching, three-state
+  scope semantics, half-open validity checks, recency half-lives, family-deduped
+  usefulness votes, RRF fusion, envelope-accurate byte budgets, and stable
+  snapshots. Scope modes are `strict`, `applicable`, and `exploratory`.
+- Durable change feed with grant-, epoch-, and expiry-bound watermarks. Cursor
+  invalidation returns `CURSOR_RESTART` with restart details; stale snapshots
+  return `STALE_SNAPSHOT`.
+- Atomic checkpoint capture with server-derived task bindings, proposal
+  semantics, intra-batch duplicate detection, mutation quotas, and strict
+  idempotency on operation, principal, namespace, and canonical request hash.
+- Private task notes bounded to 1000 UTF-8 bytes and 14 days, isolated from
+  search, summaries, review, and export.
+- Review upgrades: deterministic priority tiers, one-in-ten starvation
+  reservation, optional capability routing, independent evidence rules,
+  environment-compatible contradiction checks, compare-and-swap publication,
+  exhaustion visibility, and audited operator requeue.
+- Topic summaries inside one namespace with namespace-local slug and alias
+  resolution, source revision links, read-time dependency checks, generation
+  compare-and-swap rebuilds, and invalidation on revision changes.
+- Mentor-only consolidation proposals for summary, duplicate, correction,
+  specialization, and generalization operations. Every proposal remains a
+  candidate for independent review.
+- Aggregate memory statistics through `knowlageMCP-gatewayctl
+  knowledge-stats --days 30 --format json`, the human formatter, admin socket,
+  and operator-only `get_memory_stats`. Metrics cover capture coverage, write
+  distribution, review health, retrieval funnel, cost, repeated investigation,
+  and capture recall with small-group suppression and explicit `unknown`
+  results.
+- Backup manifest version 2 with schema, protocol, application, epoch, grant
+  generation, evidence, and deletion-ledger metadata. Restore verifies the
+  snapshot, applies the merged deletion ledger before serving, rotates the
+  database epoch and grant generation, and invalidates sessions, leases, and
+  cursors. Pre-upgrade backup runs before migration by default. Optional local
+  off-host copy destination is supported without network transport.
+- Hardened identity profile with fail-closed startup, verified trusted transport
+  principals, anonymous enrollment denial, least-privilege mapping, and
+  non-reversible principal digests. Default remains the trusted single-operator
+  profile.
+- Background worker lifecycle for outbox jobs, retries and dead-letter bounds,
+  lease reclaim, summary rebuild, task-note expiry, change-event and cursor
+  retention, and orphan evidence cleanup.
+- Canonical packaged worker and mentor skills, deterministic sync script
+  `scripts/sync_skills.py` with `--check`, packaged mentor resource
+  `knowlageMCP://mentor`, digest advertisement, bridge discrepancy warning, and
+  skill distribution tests.
+- Tiered memory acceptance corpus generator (1,600, 10,000, 100,000 entries)
+  and `benchmarks/run_memory_acceptance.py` with contract, visibility, trust,
+  load, and query-plan checks.
+- Configuration fields for storage retention and backup, hardened identity,
+  task notes, change feed, review starvation and capability routing, and
+  deterministic retrieval weights, half-lives, budgets, work ceilings, and
+  cursor limits.
+
+### Fixed
+
+- Legacy schema-version-1 JSONL imports apply the live and supplied deletion
+  ledger inside the import transaction, so forgotten objects stay unimported
+  and do not populate derived identifiers; admin import forwards the ledger for
+  schema version 1 too.
+- Verified change-feed watermarks gate removal events on publication history
+  or recorded was-published state instead of evidence class, so retracted
+  never-published candidates do not leak IDs while published removals still
+  appear.
+- Malformed or non-object cursor filter JSON returns `CURSOR_RESTART`.
+- Worker orphan-upload finalization catches lock and filesystem errors, counts
+  the error, logs a bounded warning, and retries on the next tick.
+- Identifier maintenance during import propagates non-missing-table
+  operational errors instead of silently swallowing them.
+
+### Changed
+
+- Operator export/import routes through the schema-version-2 transfer helpers:
+  `service.admin_dispatch` export/import defaults to schema version 2, and
+  `gatewayctl export`/`import` and `AdminClient` forward `--schema-version`
+  and `--ledger`. The v2 format preserves revision policy, topics, feedback,
+  and lifecycle metadata while excluding task notes, counters, change-feed
+  state, cursors, idempotency, audit rows, and derived summaries; imports
+  rebuild derived rows and respect the deletion ledger. Legacy schema-version-1
+  service methods, `--schema-version 1`, and v1 file imports remain available.
+- `scripts/check.sh` and CI run `python scripts/sync_skills.py --check`; CI
+  package verification now expects 25 canonical tool names and both packaged
+  resources.
+- README, configuration, protocol, data model, operations, mentor, integration,
+  security, testing, and troubleshooting documentation updated for the v2
+  surface, schema 4, migration, and legacy client behavior.
+
+### Validation
+
+- The acceptance suite passes 50/50 on the current tree, and the full suite has
+  691 tests (524 unit, 60 integration, 40 security, 10 quality, 7 skill
+  distribution, 50 acceptance). `./scripts/check.sh` exits 0, including build
+  and wheel smoke checks.
+
 ## [0.1.0] - 2026-11-11
 
 ### Added

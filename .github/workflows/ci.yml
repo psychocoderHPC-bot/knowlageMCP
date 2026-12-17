@@ -73,7 +73,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e '.[dev]'
-      - name: Run unit, integration, and security tests
+      - name: Check packaged skill copies
+        run: python scripts/sync_skills.py --check
+      - name: Run unit, integration, security, quality, and acceptance tests
         run: pytest
 
   reuse:
@@ -121,11 +123,16 @@ jobs:
           import pathlib
 
           assert knowlage_mcp.__version__ == "0.1.0"
-          assert knowlage_mcp.TOOL_NAMES and len(knowlage_mcp.TOOL_NAMES) == 15
+          assert knowlage_mcp.TOOL_NAMES and len(knowlage_mcp.TOOL_NAMES) == 25
+          assert "memory_v2" in knowlage_mcp.CAPABILITIES
 
-          skill = importlib.resources.files(knowlage_mcp).joinpath("resources", "SKILL.md")
+          resources = importlib.resources.files(knowlage_mcp).joinpath("resources")
+          skill = resources.joinpath("SKILL.md")
           assert skill.is_file(), "packaged SKILL.md is missing"
           assert skill.read_text(encoding="utf-8").strip()
+          mentor = resources.joinpath("mentor.md")
+          assert mentor.is_file(), "packaged mentor.md is missing"
+          assert mentor.read_text(encoding="utf-8").strip()
 
           import knowlage_mcp.integrations.qdrant
           import knowlage_mcp.integrations.embeddings

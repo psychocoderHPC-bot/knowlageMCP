@@ -212,7 +212,9 @@ knowlageMCP-gatewayctl integrations import-memories FILE [--dry-run] [--json]
 - `reindex` rebuilds FTS5 and, when `integrations.vector.backend` is not
   `none`, embeds the current published, disputed, and candidate revisions
   into a new generation. The previous ready generation for a different model
-  or dimension set is marked `stale`; the new one is marked `ready`.
+  or dimension set is marked `stale`; the new one is marked `ready`. Compact
+  search, context modes, topic reads, and change-feed hydration re-check the
+  generation and drop stale hits before returning results.
 - `extract` resolves every entry before calling the extractor. For one entry
   the JSON result keeps the top-level `entry_id`, `revision_id`, `extractor`,
   `available`, and `proposals` fields; every result also lists per-entry rows
@@ -274,6 +276,32 @@ on every semantic search, even when `allow_private_text` is false.
 and private namespace content is embedded and indexed only when it is true.
 With false, that content stays in SQLite and is reachable only through
 lexical search. Local providers (`hash`) and `none` never leave the host.
+
+## Memory v2 interaction
+
+The memory-v2 retrieval paths keep the same trust boundary. `search_compact`,
+`get_context` modes, `find_related`, `get_topic`, and change-feed hydration run
+canonical SQL eligibility before any vector merge. A vector hit is accepted
+only after the canonical row still exists in the same generation, matches the
+content hash, remains readable, has a non-superseded and non-archived lifecycle,
+and passes half-open validity and applicability checks. Stale, unreadable,
+expired, or forgotten hits are dropped even when a reranker places them first.
+
+- `retrieval.semantic_timeout_s` bounds a semantic backend call. A timeout
+  returns lexical results with a warning, matching other fail-open paths.
+- `retrieval.semantic_min_score` filters vector hits below the configured
+  similarity floor before merging.
+- `retrieval.rrf_k` and `retrieval.weights` control deterministic ranking and
+  are versioned through `retrieval.scoring_version`.
+- Vector merge happens after canonical filtering and before byte budgeting, so
+  the final serialized envelope still fits `max_bytes`.
+- `find_related` returns authorized duplicate, overlap, and conflict hints from
+  canonical rows; it never asks an external model to merge or publish.
+
+Statistics report external-processing flags for embeddings and reranking in
+`doctor` diagnostics and for operator statistics. Remote embeddings and remote
+reranking remain disabled by default. Namespace-specific permission for
+private text is still required before private content can be indexed.
 
 ## Contract tests
 

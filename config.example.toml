@@ -25,14 +25,46 @@ backup_dir = "~/.local/share/knowlageMCP/backups"
 runtime_socket = "~/.local/state/knowlageMCP/admin.sock"
 evidence_quota_bytes = 1073741824
 database_soft_limit_bytes = 1073741824
+# Optional independently retained deletion ledger (JSONL or JSON array) applied
+# on restore. Paths must be absolute after ~ expansion.
+# deletion_ledger_path = "~/.local/share/knowlageMCP/deletion-ledger.jsonl"
+# Snapshot an existing older-schema database before migrating it.
+migration_backup_before_upgrade = true
+# Optional local off-host copy destination for verified snapshots. No network
+# transport is implemented; mount storage yourself if the copy must leave the host.
+# offhost_backup_dir = "/mnt/backup/knowlageMCP"
+# SQLite concurrency and cache tuning for concurrent readers plus one writer.
+sqlite_busy_timeout_ms = 10000
+sqlite_wal_autocheckpoint_pages = 10000
+sqlite_cache_size_kib = 16384
+sqlite_mmap_size_bytes = 268435456
+sqlite_journal_size_limit_bytes = 67108864
+# Cap for bounded BEGIN IMMEDIATE polling; 0 uses SQLite busy handler.
+sqlite_busy_poll_max_ms = 10
 
-# Registration, session lifetimes (durations such as 8h), and namespace defaults.
+# Registration, session lifetimes (durations such as 8h), namespace defaults,
+# and the optional hardened identity profile.
 [identity]
 initial_namespace = "shared"
 personal_namespace = "personal"
 allow_self_registration = true
+# Default profile: one trusted operator and terok containers. Self-registration
+# does not authenticate independent people. Hardened mode requires a verified
+# trusted transport and fails closed when the principal is missing.
+hardened = false
+# "none" (default) or "trusted_transport". In hardened mode only
+# "trusted_transport" is accepted.
+auth_provider = "none"
+# Unset by default. Set false to deny anonymous enrollment while keeping
+# authenticated registration. Hardened mode forbids true.
+# allow_anonymous_enrollment = false
+# Header carrying the verified principal from the trusted transport.
+principal_header = "X-Knowlage-Principal"
 session_idle_timeout = "8h"
 session_absolute_lifetime = "24h"
+# Persisted sliding-session touches are throttled; expiry is still checked on
+# every request and the effective interval is capped at session_idle_timeout/4.
+session_touch_interval = "30s"
 mentor_request_lifetime = "10m"
 mentor_approved_lifetime = "2h"
 child_ticket_lifetime = "5m"
@@ -55,17 +87,64 @@ search_max_bytes = 8000
 detail_page_bytes = 12000
 claim_body_bytes = 8192
 evidence_object_bytes = 262144
+# Memory v2 retention and bounds.
+change_event_retention_s = 2592000
+watermark_ttl_s = 2592000
+task_note_max_bytes = 1000
+task_note_ttl_s = 1209600
+checkpoint_max_items = 3
+effective_vote_min_group = 5
 
-# Review queue leases and per-session mentor budget.
+# Review queue leases, per-session mentor budget, starvation prevention, and
+# optional capability routing.
 [review]
 lease_seconds = 600
 max_attempts = 3
 mentor_items_per_session = 20
+starvation_every = 10
+capability_routing = false
 
-# Search backend selection for this release.
+# Search backend selection and deterministic memory-v2 retrieval settings.
 [retrieval]
 include_candidates = true
 backend = "fts5"
+startup_bytes = 2000
+compact_search_bytes = 2400
+compact_max_results = 5
+max_bytes = 8000
+max_results = 10
+rrf_k = 60
+scoring_version = "v2.1"
+semantic_timeout_s = 1.5
+semantic_min_score = 0.15
+work_ceiling = 200
+lane_pool_min = 50
+page_cursor_ttl_s = 1800
+page_cursor_max = 256
+
+# Ranking weights R (relevance), A (applicability), E (evidence), I (importance),
+# F (freshness), and U (usefulness). Values must sum to 1.0 within 0.01.
+[retrieval.weights]
+R = 0.45
+A = 0.20
+E = 0.15
+I = 0.08
+F = 0.07
+U = 0.05
+
+# Freshness half-lives in days by knowledge class. Durable preferences and
+# instructions do not decay.
+[retrieval.half_life_days]
+service = 2
+host = 30
+performance = 45
+compiler = 90
+
+# In-memory aggregation and periodic flush for operator counter buckets.
+[telemetry]
+flush_interval_s = 2.0
+max_pending_events = 4096
+max_pending_buckets = 1024
 
 # Retention for scheduled online SQLite backups.
 [backup]

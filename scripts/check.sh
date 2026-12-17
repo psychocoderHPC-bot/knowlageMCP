@@ -9,6 +9,8 @@
 #   PYTHON=python3.14 ./scripts/check.sh
 #   SKIP_BUILD=1 ./scripts/check.sh
 #
+# Runs lint, formatting, typing, skill sync, full tests including acceptance,
+# quality corpus, REUSE lint, and (unless skipped) build and wheel smoke.
 # SKIP_BUILD=1 skips `python -m build` and the wheel-install smoke test.
 # Every other step still runs. The script stops at the first failing command
 # and prints the commands it executed at the end.
@@ -52,6 +54,7 @@ run "Install package with dev extras" "$VENV/bin/python" -m pip install -e '.[de
 run "ruff check" "$VENV/bin/ruff" check .
 run "ruff format --check" "$VENV/bin/ruff" format --check .
 run "mypy" "$VENV/bin/mypy" src/knowlage_mcp
+run "Skills sync check" "$VENV/bin/python" scripts/sync_skills.py --check
 run "pytest (full suite)" "$VENV/bin/pytest" -q
 run "pytest (quality corpus)" "$VENV/bin/pytest" tests/quality -q -s
 run "REUSE lint" "$VENV/bin/reuse" lint
@@ -77,8 +80,8 @@ else
     run "Install built wheel into the smoke environment" \
         "$SMOKE_DIR/venv/bin/python" -m pip install "$WHEEL"
 
-    run_in "$SMOKE_DIR" "Verify wheel imports and packaged SKILL.md" \
-        "$SMOKE_DIR/venv/bin/python" -c 'import importlib.resources, knowlage_mcp, knowlage_mcp.integrations.qdrant, knowlage_mcp.integrations.embeddings, knowlage_mcp.integrations.rerank, knowlage_mcp.integrations.graphiti, knowlage_mcp.integrations.mem0, knowlage_mcp.integrations.registry; assert knowlage_mcp.__version__ == "0.1.0"; skill = importlib.resources.files(knowlage_mcp).joinpath("resources", "SKILL.md"); assert skill.is_file() and skill.read_text(encoding="utf-8").strip()'
+    run_in "$SMOKE_DIR" "Verify wheel imports and packaged skills" \
+        "$SMOKE_DIR/venv/bin/python" -c 'import importlib.resources, knowlage_mcp, knowlage_mcp.integrations.qdrant, knowlage_mcp.integrations.embeddings, knowlage_mcp.integrations.rerank, knowlage_mcp.integrations.graphiti, knowlage_mcp.integrations.mem0, knowlage_mcp.integrations.registry; assert knowlage_mcp.__version__ == "0.1.0"; assert len(knowlage_mcp.TOOL_NAMES) == 25 and "memory_v2" in knowlage_mcp.CAPABILITIES; resources = importlib.resources.files(knowlage_mcp).joinpath("resources"); skill = resources.joinpath("SKILL.md"); mentor = resources.joinpath("mentor.md"); assert skill.is_file() and skill.read_text(encoding="utf-8").strip(); assert mentor.is_file() and mentor.read_text(encoding="utf-8").strip()'
 
     run_in "$SMOKE_DIR" "knowlageMCP-gateway --version" \
         "$SMOKE_DIR/venv/bin/knowlageMCP-gateway" --version

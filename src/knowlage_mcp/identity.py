@@ -13,16 +13,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import sqlite3
 import string
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any, cast
 
 from .config import Config
-from .db import Database, iso, parse_iso
+from .db import Database, get_metadata, iso, parse_iso, set_metadata
 from .models import (
     Delegation,
     ErrorCode,
@@ -49,6 +51,109 @@ from .policy import (
 )
 
 EventSink = Callable[[dict[str, Any]], None]
+
+_HARDENED_PROVIDERS = frozenset({"none", "trusted_transport"})
+
+
+def principal_digest(principal: str) -> str:
+    """Return a non-reversible identifier for an authenticated principal."""
+    return hashlib.sha256(principal.encode("utf-8")).hexdigest()
+
+
+def verified_principal_from_headers(
+    headers: Mapping[str, str],
+    config: Config,
+    *,
+    transport_verified: bool,
+) -> str | None:
+    """Return a trusted transport principal in hardened mode, else ``None``.
+
+    The gateway must only set ``transport_verified`` after validating the
+    configured trusted transport. Untrusted clients cannot supply a principal
+    header to bypass hardening.
+    """
+    identity = config.identity
+    if not bool(getattr(identity, "hardened", False)):
+        return None
+    provider = str(getattr(identity, "auth_provider", "none") or "none").strip().lower()
+    if provider != "trusted_transport" or not transport_verified:
+        return None
+    header = str(getattr(identity, "principal_header", "X-Knowlage-Principal") or "")
+    if not header:
+        return None
+    value: str | None = None
+    for key, raw in headers.items():
+        if str(key).lower() == header.lower():
+            value = str(raw)
+            break
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned.encode("utf-8")) > 256:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in cleaned):
+        return None
+    return cleaned
+
+
+def _is_loopback_peer(host: str | None) -> bool:
+    """Return whether a connected TCP peer is on the local host."""
+    if not host:
+        return False
+    candidate = str(host).strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    if not candidate:
+        return False
+    if candidate.lower() == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def trusted_transport_verified(peer_host: str | None, config: Config) -> bool:
+    """Return whether a request peer is a verified local trusted transport.
+
+    The gateway trusts principal headers only in hardened ``trusted_transport``
+    mode and only when the request arrives over loopback, where the deployment
+    terminates the trusted proxy that strips spoofed client headers. A remote
+    or unknown peer is never trusted, so forged headers fail closed.
+    """
+    identity = config.identity
+    if not bool(getattr(identity, "hardened", False)):
+        return False
+    provider = str(getattr(identity, "auth_provider", "none") or "none").strip().lower()
+    if provider != "trusted_transport":
+        return False
+    return _is_loopback_peer(peer_host)
+
+
+def registration_transport_context(
+    headers: Mapping[str, str] | None,
+    config: Config,
+    *,
+    transport_verified: bool,
+) -> tuple[str | None, bool | None]:
+    """Return the verified principal and provider availability for registration.
+
+    Non-hardened mode returns ``(None, None)`` so transports cannot inject a
+    principal into normal self-registration. In hardened mode the trusted
+    provider is available only when the request arrived over the verified
+    transport boundary; missing or malformed headers then fail with
+    ``AUTH_REQUIRED`` while an unverified transport fails with
+    ``BACKEND_UNAVAILABLE``.
+    """
+    if not bool(getattr(config.identity, "hardened", False)):
+        return None, None
+    provider = str(getattr(config.identity, "auth_provider", "none") or "none").strip().lower()
+    available = bool(transport_verified and provider == "trusted_transport")
+    principal = verified_principal_from_headers(headers or {}, config, transport_verified=transport_verified)
+    return principal, available
 
 
 def new_id(prefix: str) -> str:
@@ -94,6 +199,72 @@ class IdentityManager:
         self._limiter = SlidingWindowLimiter(monotonic)
         self._request_limiter = TokenBucketLimiter(monotonic)
         self._global_request_limiter = TokenBucketLimiter(monotonic)
+        self._auth_local = threading.local()
+        if self._hardened():
+            provider = self._auth_provider()
+            if provider not in _HARDENED_PROVIDERS:
+                raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "identity provider is misconfigured")
+            if provider == "none":
+                raise ServiceError(
+                    ErrorCode.BACKEND_UNAVAILABLE, "hardened identity provider is not configured"
+                )
+
+    # -- hardened identity helpers --------------------------------------
+    def _hardened(self) -> bool:
+        return bool(getattr(self.config.identity, "hardened", False))
+
+    def _auth_provider(self) -> str:
+        raw = getattr(self.config.identity, "auth_provider", "none")
+        return str(raw or "none").strip().lower()
+
+    def _principal_agent(self, conn: sqlite3.Connection, digest: str) -> str | None:
+        if (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata'").fetchone()
+            is None
+        ):
+            return None
+        return get_metadata(conn, f"principal:{digest}")
+
+    def _bind_principal_agent(self, conn: sqlite3.Connection, digest: str, agent_id: str) -> None:
+        if (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata'").fetchone()
+            is None
+        ):
+            return
+        set_metadata(conn, f"principal:{digest}", agent_id)
+        set_metadata(conn, f"agent:{agent_id}:principal", digest)
+
+    def _agent_has_verified_identity(self, conn: sqlite3.Connection, agent_id: str) -> bool:
+        if (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata'").fetchone()
+            is None
+        ):
+            return False
+        return bool(get_metadata(conn, f"agent:{agent_id}:principal"))
+
+    def principal_for_agent(self, agent_id: str) -> str | None:
+        """Return the non-reversible principal digest bound to an agent."""
+        conn = self.db.connect()
+        if (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata'").fetchone()
+            is None
+        ):
+            return None
+        return get_metadata(conn, f"agent:{agent_id}:principal")
+
+    def identity_status(self) -> dict[str, Any]:
+        """Return a redacted hardening summary for diagnostics."""
+        provider = self._auth_provider()
+        hardened = self._hardened()
+        return {
+            "hardened": hardened,
+            "auth_provider": provider,
+            "provider_supported": provider in _HARDENED_PROVIDERS,
+            "anonymous_enrollment_allowed": False
+            if hardened
+            else bool(self.config.identity.allow_self_registration),
+            "verified_transport_required": hardened,
+        }
 
     # -- helpers ---------------------------------------------------------
     def _now(self) -> datetime:
@@ -204,14 +375,6 @@ class IdentityManager:
                 "UPDATE review_jobs SET state = 'queued', lease_owner = NULL, "
                 "lease_id = NULL, lease_expires_at = NULL WHERE state = 'leased'"
             ).rowcount
-            self._audit(
-                conn,
-                actor=None,
-                action="bootstrap",
-                object_type="gateway",
-                details=counts,
-                at=at,
-            )
         return counts
 
     # -- registration ----------------------------------------------------
@@ -225,13 +388,44 @@ class IdentityManager:
         provider: str | None = None,
         task: str | None = None,
         source: str = "unknown",
+        verified_principal: str | None = None,
+        auth_provider_available: bool | None = None,
     ) -> Registration:
         if mode not in {"root", "child"}:
             raise ServiceError(ErrorCode.INVALID_ARGUMENT, "mode must be 'root' or 'child'")
         identity = self.config.identity
         limits = self.config.limits
-        if mode == "root" and not identity.allow_self_registration:
-            raise ServiceError(ErrorCode.FORBIDDEN, "self-registration is disabled")
+        hardened = self._hardened()
+        provider = self._auth_provider()
+        principal_digest_value: str | None = None
+        if hardened:
+            if provider not in _HARDENED_PROVIDERS:
+                raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "identity provider is misconfigured")
+            if auth_provider_available is False:
+                raise ServiceError(
+                    ErrorCode.BACKEND_UNAVAILABLE, "identity verification service is unavailable"
+                )
+            if provider == "none":
+                raise ServiceError(
+                    ErrorCode.BACKEND_UNAVAILABLE, "hardened identity provider is not configured"
+                )
+            if not verified_principal:
+                raise ServiceError(ErrorCode.AUTH_REQUIRED, "verified transport principal is required")
+            cleaned_principal = str(verified_principal).strip()
+            if (
+                not cleaned_principal
+                or len(cleaned_principal.encode("utf-8")) > 256
+                or any(ord(char) < 32 or ord(char) == 127 for char in cleaned_principal)
+            ):
+                raise ServiceError(ErrorCode.FORBIDDEN, "verified principal is malformed")
+            principal_digest_value = principal_digest(cleaned_principal)
+        else:
+            raw_anonymous = getattr(identity, "allow_anonymous_enrollment", None)
+            anonymous_allowed = bool(identity.allow_self_registration) and (
+                raw_anonymous is None or bool(raw_anonymous)
+            )
+            if mode == "root" and not anonymous_allowed:
+                raise ServiceError(ErrorCode.FORBIDDEN, "self-registration is disabled")
         if mode == "child" and not ticket:
             raise ServiceError(ErrorCode.INVALID_ARGUMENT, "child registration requires a ticket")
 
@@ -314,18 +508,44 @@ class IdentityManager:
                         continue
                     self._insert_grant(conn, agent_id, namespace, role, at)
             else:
-                agent_id = new_id("agt")
-                root_agent_id = agent_id
-                conn.execute(
-                    """
-                    INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, label, model,
-                                        provider, task, enrollment_mode, created_at, revoked_at)
-                    VALUES (?, ?, NULL, ?, ?, ?, ?, 'self', ?, NULL)
-                    """,
-                    (agent_id, root_agent_id, label, model, provider, task, iso(at)),
+                existing_principal_agent = (
+                    self._principal_agent(conn, principal_digest_value)
+                    if hardened and principal_digest_value is not None
+                    else None
                 )
-                for role in DEFAULT_ROOT_ROLES:
-                    self._insert_grant(conn, agent_id, identity.initial_namespace, role, at)
+                if existing_principal_agent is not None:
+                    existing_agent = conn.execute(
+                        "SELECT * FROM agents WHERE agent_id = ?", (existing_principal_agent,)
+                    ).fetchone()
+                    if existing_agent is None or existing_agent["revoked_at"] is not None:
+                        raise ServiceError(ErrorCode.FORBIDDEN, "verified principal is revoked")
+                    agent_id = str(existing_agent["agent_id"])
+                    root_agent_id = str(existing_agent["root_agent_id"])
+                else:
+                    agent_id = new_id("agt")
+                    root_agent_id = agent_id
+                    conn.execute(
+                        """
+                        INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, label, model,
+                                            provider, task, enrollment_mode, created_at, revoked_at)
+                        VALUES (?, ?, NULL, ?, ?, ?, ?, 'self', ?, NULL)
+                        """,
+                        (agent_id, root_agent_id, label, model, provider, task, iso(at)),
+                    )
+                    if hardened and principal_digest_value is not None:
+                        # Least privilege: a new authenticated principal receives
+                        # only reader access until the operator grants more.
+                        self._insert_grant(
+                            conn,
+                            agent_id,
+                            identity.initial_namespace,
+                            NamespaceRole.READER,
+                            at,
+                        )
+                        self._bind_principal_agent(conn, principal_digest_value, agent_id)
+                    else:
+                        for role in DEFAULT_ROOT_ROLES:
+                            self._insert_grant(conn, agent_id, identity.initial_namespace, role, at)
 
             session_id = new_id("ses")
             conn.execute(
@@ -354,7 +574,17 @@ class IdentityManager:
                 action="agent.register",
                 object_type="agent",
                 object_id=agent_id,
-                details={"mode": mode, "root_agent_id": root_agent_id, "session_id": session_id},
+                details={
+                    "mode": mode,
+                    "root_agent_id": root_agent_id,
+                    "session_id": session_id,
+                    "hardened": hardened,
+                    **(
+                        {"principal_digest": principal_digest_value}
+                        if principal_digest_value is not None
+                        else {}
+                    ),
+                },
                 at=at,
             )
         return Registration(
@@ -444,39 +674,142 @@ class IdentityManager:
         )
 
     # -- authentication --------------------------------------------------
+    def _session_touch_interval(self) -> timedelta:
+        """Effective throttle for persisting sliding session activity.
+
+        The interval never exceeds a quarter of the idle timeout so a
+        continuously active session cannot expire between persisted touches.
+        A configured value of zero disables throttling.
+        """
+        idle_seconds = max(0, int(self.config.identity.session_idle_timeout))
+        configured = max(0, int(getattr(self.config.identity, "session_touch_interval", 30)))
+        effective = min(configured, idle_seconds // 4) if configured > 0 else 0
+        return timedelta(seconds=effective)
+
+    @staticmethod
+    def _cached_instant(cache: dict[str, datetime], value: Any) -> datetime:
+        key = str(value)
+        parsed = cache.get(key)
+        if parsed is None:
+            parsed = parse_iso(key)
+            if len(cache) > 512:
+                cache.clear()
+            cache[key] = parsed
+        return parsed
+
     def authenticate(self, token: str | None) -> SessionInfo:
         if not token:
             raise ServiceError(ErrorCode.AUTH_REQUIRED, "a session token is required")
         digest = hash_token(token)
         at = self._now()
-        with self.db.transaction() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE token_hash = ?", (digest,)).fetchone()
-            if row is None or not hmac.compare_digest(str(row["token_hash"]), digest):
-                raise ServiceError(ErrorCode.AUTH_REQUIRED, "session token is not registered")
-            if row["revoked_at"] is not None:
-                raise ServiceError(ErrorCode.SESSION_EXPIRED, "session was revoked")
-            absolute = parse_iso(str(row["absolute_expires_at"]))
-            idle = parse_iso(str(row["idle_expires_at"]))
-            if absolute <= at:
-                raise ServiceError(ErrorCode.SESSION_EXPIRED, "session absolute lifetime expired")
-            if idle <= at:
-                raise ServiceError(ErrorCode.SESSION_EXPIRED, "session idle timeout expired")
-            agent = conn.execute(
-                "SELECT revoked_at FROM agents WHERE agent_id = ?", (row["agent_id"],)
-            ).fetchone()
-            if agent is None or agent["revoked_at"] is not None:
-                raise ServiceError(ErrorCode.SESSION_EXPIRED, "agent was revoked")
-            refreshed = min(
-                at + timedelta(seconds=int(self.config.identity.session_idle_timeout)),
-                absolute,
+        at_iso = iso(at)
+        rows = (
+            self.db.connect()
+            .execute(
+                """
+                SELECT s.session_id, s.agent_id, s.root_agent_id, s.actor_handle, s.token_hash,
+                       s.created_at, s.last_seen_at, s.idle_expires_at, s.absolute_expires_at,
+                       s.revoked_at, a.agent_id AS agent_exists,
+                       a.revoked_at AS agent_revoked_at,
+                       g.grant_id, g.agent_id AS grant_agent_id, g.namespace AS grant_namespace,
+                       g.role AS grant_role, g.created_at AS grant_created_at,
+                       g.expires_at AS grant_expires_at, g.revoked_at AS grant_revoked_at
+                FROM sessions s
+                LEFT JOIN agents a ON a.agent_id = s.agent_id
+                LEFT JOIN grants g ON g.agent_id = s.agent_id
+                    AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?)
+                WHERE s.token_hash = ?
+                ORDER BY g.namespace, g.role
+                """,
+                (at_iso, digest),
             )
-            conn.execute(
-                "UPDATE sessions SET last_seen_at = ?, idle_expires_at = ? WHERE session_id = ?",
-                (iso(at), iso(refreshed), row["session_id"]),
+            .fetchall()
+        )
+        if not rows:
+            raise ServiceError(ErrorCode.AUTH_REQUIRED, "session token is not registered")
+        first = rows[0]
+        if not hmac.compare_digest(str(first["token_hash"]), digest):
+            raise ServiceError(ErrorCode.AUTH_REQUIRED, "session token is not registered")
+        if first["revoked_at"] is not None:
+            raise ServiceError(ErrorCode.SESSION_EXPIRED, "session was revoked")
+        cache = getattr(self._auth_local, "state", None)
+        if cache is None:
+            cache = {"iso": {}, "grants": {}}
+            self._auth_local.state = cache
+        iso_cache: dict[str, datetime] = cache["iso"]
+        grant_cache: dict[str, tuple[tuple[tuple[Any, ...], ...], tuple[Grant, ...]]] = cache["grants"]
+        absolute = self._cached_instant(iso_cache, first["absolute_expires_at"])
+        idle = self._cached_instant(iso_cache, first["idle_expires_at"])
+        if absolute <= at:
+            raise ServiceError(ErrorCode.SESSION_EXPIRED, "session absolute lifetime expired")
+        if idle <= at:
+            raise ServiceError(ErrorCode.SESSION_EXPIRED, "session idle timeout expired")
+        if first["agent_exists"] is None or first["agent_revoked_at"] is not None:
+            raise ServiceError(ErrorCode.SESSION_EXPIRED, "agent was revoked")
+        agent_id = str(first["agent_id"])
+        grant_rows = tuple(
+            (
+                str(row["grant_id"]),
+                str(row["grant_agent_id"]),
+                str(row["grant_namespace"]),
+                str(row["grant_role"]),
+                str(row["grant_created_at"]),
+                None if row["grant_expires_at"] is None else str(row["grant_expires_at"]),
+                None if row["grant_revoked_at"] is None else str(row["grant_revoked_at"]),
             )
-            row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (row["session_id"],)).fetchone()
-            assert row is not None
-            return self._session_info(conn, row, at)
+            for row in rows
+            if row["grant_id"] is not None
+        )
+        cached = grant_cache.get(agent_id)
+        if cached is not None and cached[0] == grant_rows:
+            grants = cached[1]
+        else:
+            grants = tuple(
+                Grant(
+                    grant_id=row[0],
+                    agent_id=row[1],
+                    namespace=row[2],
+                    role=NamespaceRole(row[3]),
+                    created_at=self._cached_instant(iso_cache, row[4]),
+                    expires_at=self._cached_instant(iso_cache, row[5]) if row[5] is not None else None,
+                    revoked_at=self._cached_instant(iso_cache, row[6]) if row[6] is not None else None,
+                )
+                for row in grant_rows
+            )
+            if len(grant_cache) > 4096:
+                grant_cache.clear()
+            grant_cache[agent_id] = (grant_rows, grants)
+        refreshed = min(
+            at + timedelta(seconds=int(self.config.identity.session_idle_timeout)),
+            absolute,
+        )
+        last_seen = self._cached_instant(iso_cache, first["last_seen_at"])
+        session = SessionInfo.model_construct(
+            session_id=str(first["session_id"]),
+            agent_id=agent_id,
+            root_agent_id=str(first["root_agent_id"]),
+            actor_handle=str(first["actor_handle"]),
+            created_at=self._cached_instant(iso_cache, first["created_at"]),
+            last_seen_at=at,
+            idle_expires_at=refreshed,
+            absolute_expires_at=absolute,
+            revoked_at=None,
+            grants=grants,
+        )
+        # Authentication and expiry checks are complete. Persisting the sliding
+        # activity is throttled so read requests do not open a writer
+        # transaction each time; the returned derived timestamps stay identical
+        # to the previous eager behavior.
+        touch_interval = self._session_touch_interval()
+        elapsed = at - last_seen
+        if touch_interval <= timedelta(0) or elapsed >= touch_interval:
+            self.db.try_autocommit_write(
+                "UPDATE sessions SET last_seen_at = ?, idle_expires_at = ? "
+                "WHERE session_id = ? AND revoked_at IS NULL",
+                (iso(at), iso(refreshed), str(first["session_id"])),
+                busy_timeout_ms=50,
+            )
+        return session
 
     def resolve_actor(
         self,
@@ -585,6 +918,14 @@ class IdentityManager:
         cleaned = tuple(dict.fromkeys(str(scope).strip() for scope in scopes if str(scope).strip()))
         with self.db.transaction() as conn:
             self._live_session(conn, session.session_id, at)
+            if self._hardened():
+                provider = self._auth_provider()
+                if provider not in _HARDENED_PROVIDERS or provider == "none":
+                    raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "identity verification is unavailable")
+                if not self._agent_has_verified_identity(conn, session.agent_id):
+                    raise ServiceError(
+                        ErrorCode.FORBIDDEN, "verified identity is required for mentor enrollment"
+                    )
             require_namespace(conn, namespace)
             if not can_read(conn, session.agent_id, namespace, at):
                 raise ServiceError(ErrorCode.FORBIDDEN, "read access to the namespace is required")
@@ -910,4 +1251,8 @@ __all__ = [
     "generate_session_token",
     "hash_token",
     "new_id",
+    "principal_digest",
+    "registration_transport_context",
+    "trusted_transport_verified",
+    "verified_principal_from_headers",
 ]

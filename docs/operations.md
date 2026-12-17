@@ -28,7 +28,12 @@ It then shows a summary, validates, creates private directories (0700),
 writes the config (0600, atomic rename), initializes the schema, and prints
 the next commands. Re-running preserves existing data and config unless
 explicit replace options are supplied; it never truncates an existing database
-and validates port availability without silently picking a different port.
+and validates port availability without silently picking a different port. If
+the existing database schema is older than the target (schema 4), bootstrap
+creates a consistent pre-upgrade snapshot first when
+`storage.migration_backup_before_upgrade` is true and aborts if that snapshot
+fails. See [migration-v2.md](migration-v2.md) for the upgrade procedure and
+rollback rules.
 
 Non-interactive (CI):
 
@@ -64,6 +69,18 @@ but preserves agents, grants, knowledge, and the audit log. `loginctl
 enable-linger $USER` keeps the service running after logout; it is optional and
 not enabled automatically.
 
+## Background workers
+
+The gateway runs bounded background workers for the outbox queue. They process
+vector index updates and topic summary rebuilds with deterministic unique keys,
+bounded retry counts, dead-letter limits, and lease reclaim after restart.
+Maintenance ticks also purge expired task notes, change events beyond
+`limits.change_event_retention_s`, expired cursors, and orphan evidence uploads
+after a grace period. Worker loops do not call external networks or models while
+holding a writer transaction and log no claim or token content. Queue state,
+failed or dead counts, and exhausted review jobs appear in `doctor` and the
+operator diagnostics payload.
+
 ## Status and diagnostics
 
 ```bash
@@ -73,13 +90,19 @@ knowlageMCP-gatewayctl smoke-test [--json]
 knowlageMCP-gatewayctl watch
 ```
 
-- `status`: version, protocol version, schema version, listener, session and
-  agent counts, database size against the soft limit.
+- `status`: version, protocol version, schema version, listener, session,
+  agent, entry, revision, review, and audit counts, database size against the
+  soft limit, and queued review jobs.
 - `doctor`: checks config validity, permissions, SQLite/FTS5 availability,
-  migration version, free space, the listener, the admin socket mode and path,
-  optional backend readiness, and host/container connection hints. It never
-  leaks secrets. Each check reports its name, result, and a short detail; a
-  failing check lowers the overall `ok` flag instead of being silently dropped.
+  schema version against the target (4), free space, the listener, the admin
+  socket mode and path, optional hardened identity readiness, optional backend
+  readiness, and host/container connection hints. It never leaks secrets. Each
+  check reports its name, result, and a short detail; a failing check lowers
+  the overall `ok` flag instead of being silently dropped. Operator diagnostics
+  also expose redacted counters for migration quarantine, outbox states,
+  pending and exhausted review jobs, expired task notes, deletion-ledger size,
+  open cursors, database epoch, grant generation, hardened identity status,
+  integration exposure, latest backup metadata, disk space, and socket mode.
 - `smoke-test`: runs health, registration, record, search, and close against
   the live service and prints each step.
 - `watch`: streams audit events live until you interrupt it.
@@ -132,10 +155,34 @@ until explicitly granted.
 knowlageMCP-gatewayctl search QUERY
 knowlageMCP-gatewayctl inspect ENTRY
 knowlageMCP-gatewayctl reviews
+knowlageMCP-gatewayctl review requeue JOB --reason "new evidence available"
+knowlageMCP-gatewayctl topic rebuild TOPIC --namespace NS
 ```
 
 `inspect` prints the full entry: revisions, sources, evidence references,
-reviews, and the provenance chain.
+reviews, and the provenance chain. `review requeue` resets attempts, clears the
+lease, queues the job again, and writes an audited reason without claim text.
+`topic rebuild` rebuilds one namespace topic summary with generation
+compare-and-swap; stale workers cannot publish over a newer generation.
+
+### Memory statistics
+
+```bash
+knowlageMCP-gatewayctl knowledge-stats --days 30 --format json
+knowlageMCP-gatewayctl knowledge-stats --days 30
+knowlageMCP-gatewayctl knowledge-stats --days 30 --namespace shared --format human
+```
+
+`knowledge-stats` reads aggregate counters and reports capture coverage, write
+distribution, review health, retrieval funnel, cost, repeated investigation,
+and capture recall. Client model and provider labels are unverified. Groups
+smaller than `limits.effective_vote_min_group` are suppressed and counted, and
+metrics without labelled input report `unknown`. The JSON output prints the
+report object directly; the human output prints a readable breakdown. The same
+aggregates are available to operator sessions through the `get_memory_stats`
+tool, and the admin socket command is `knowledge.stats`. See
+[diagnostics.md](diagnostics.md) for metric definitions and measurement
+guidance.
 
 ### Operator memory operations
 
@@ -160,33 +207,44 @@ corrections. Operator-confirmed preferences can be published directly with
   reason.
 - `forget --dry-run` reports what would be purged; `forget --yes` executes.
   Forgetting excludes the data from retrieval immediately and purges active
-  revisions, unreferenced sources, unreferenced evidence, FTS entries, caches,
-  and derived summaries. It preserves minimal non-content audit tombstones and
-  records the deletion in the deletion ledger.
+  revisions, unreferenced sources, unreferenced evidence, FTS entries, discovery
+  rows, revision policy, provenance, review and outbox jobs, summary lines and
+  sources, topic links, feedback, change-event content with IDs-only removal
+  events, retry responses, and derived index state. It preserves minimal
+  non-content audit tombstones, rotates the database epoch, and records the
+  deletion in the deletion ledger. Private task notes are task-family state,
+  not revision state; they expire within 14 days and never enter search,
+  summaries, review, or export.
 
 ## Backup
 
 ```bash
 knowlageMCP-gatewayctl backup create
 knowlageMCP-gatewayctl backup verify SNAP
-knowlageMCP-gatewayctl backup restore SNAP --destination DIR
+knowlageMCP-gatewayctl backup restore SNAP --destination DIR [--ledger PATH]
 knowlageMCP-gatewayctl backup prune [--keep-daily N] [--keep-weekly N] [--dry-run] [--json]
 ```
 
-- `create` uses SQLite's online backup API and writes a snapshot plus a
-  manifest (schema version, checksums, evidence inventory, application
-  version) to the backup directory.
-- `verify SNAP` checks the manifest checksums and integrity.
-- `restore SNAP --destination DIR` restores into a separate directory. It
-  refuses to overwrite a non-empty destination, and it re-applies the deletion
-  ledger so forgotten content does not resurrect.
-
-  The Qdrant vector index is derived and is not part of the backup snapshot, so
-  after a restore the operator should run
-  `knowlageMCP-gatewayctl integrations reindex` to rebuild it for the restored
-  database. Stale points are never trusted for ACL or scope: hits are
-  re-checked against SQLite, so the only cost is incomplete semantic recall
-  until the rebuild.
+- `create` uses SQLite's online backup API and writes an atomic snapshot plus a
+  manifest version 2 with schema, protocol, application, database checksum,
+  evidence inventory and checksums, deletion-ledger rows, database epoch, grant
+  generation, and creation time. When `storage.offhost_backup_dir` is set, the
+  same verified snapshot is copied atomically to that local directory and
+  completeness is verified; no network transfer occurs. Snapshot creation
+  failures map to structured `STORAGE_FULL` or `BACKEND_UNAVAILABLE` errors and
+  remove temporary files.
+- `verify SNAP` checks manifest fields and version, refuses symlinked or
+  escaping paths, verifies database and evidence checksums and sizes, checks
+  SQLite integrity and schema compatibility, checks evidence inventory
+  equality, and validates ledger rows. Reports redacted actionable errors.
+- `restore SNAP --destination DIR` restores into a separate empty directory. It
+  refuses symlinks, non-empty destinations, and overwriting a running database.
+  It validates the snapshot before touching the destination, applies the merged
+  deletion ledger (manifest plus live database plus `--ledger PATH` plus
+  `storage.deletion_ledger_path` when configured) across all v2 tables before
+  serving, then rotates the database epoch and grant generation and invalidates
+  sessions, leases, cursors, and derived index state. Restoring does not
+  overwrite or activate the live path.
 - `prune` applies the configured retention policy explicitly. It keeps the
   newest snapshot for each of the most recent `--keep-daily` days (default
   `backup.keep_daily`, 7) and the newest snapshot for each of the most recent
@@ -198,26 +256,49 @@ knowlageMCP-gatewayctl backup prune [--keep-daily N] [--keep-weekly N] [--dry-ru
   the removed and kept paths. Negative limits fail with `INVALID_ARGUMENT`
   (exit 4).
 
+  The Qdrant vector index is derived and is not part of the backup snapshot, so
+  after a restore the operator should run
+  `knowlageMCP-gatewayctl integrations reindex` to rebuild it for the restored
+  database. Stale points are never trusted for ACL or scope: hits are
+  re-checked against SQLite, and stale generations are dropped, so the only
+  cost is incomplete semantic recall until the rebuild.
+
 The scheduler calls the same pruning helper after each scheduled snapshot.
 Retention cannot erase content that was forgotten between snapshots and then
 captured by an older snapshot, and backups on the same disk are not protection
-against disk loss. No forensic erasure from SSDs or external backups is
-claimed.
+against disk loss. Document the backup expiry window and replay limits for your
+deployment. Protected off-host storage is an operator responsibility; the
+configured off-host directory is a local copy only. No forensic erasure from
+SSDs or external backups is claimed.
 
 ## Export and import
 
 ```bash
 knowlageMCP-gatewayctl export --namespace NS --output FILE
-knowlageMCP-gatewayctl import FILE --dry-run
+knowlageMCP-gatewayctl import FILE --dry-run --ledger LEDGER
 ```
 
-The format is JSONL with a schema version, sources, immutable revision IDs,
-and namespaces. Exports preserve source attribution and any stated content
-license; operational knowledge is not automatically relicensed. Imports are
-operator-initiated, idempotent, and untrusted by default: imported role names
-or `verified` labels never grant authority. `--dry-run` validates the file and
-reports what would change without writing. Imports are bounded to 32 MiB and
-50,000 records; split larger files before importing.
+Operator export/import defaults to JSONL schema version 2. Exports preserve
+sources, immutable revision IDs, namespaces, revision policy, topics,
+sanitized feedback, lifecycle, and trust metadata while excluding task notes,
+counters, change-feed state and cursors, idempotency, audit rows, and derived
+summaries. Imports rebuild discovery, policy, FTS, topics, and summaries;
+imports are operator-initiated, idempotent, and apply the deletion ledger
+(`--ledger`, the live database ledger, or the configured
+`storage.deletion_ledger_path`) so deleted objects are never reactivated.
+Archived and superseded revisions are preserved without becoming current.
+`--dry-run` validates the file and reports what would change without writing.
+Imports are bounded to 32 MiB and 50,000 records; split larger files before
+importing. Exports preserve source attribution and any stated content license;
+operational knowledge is not automatically relicensed.
+
+The schema-version-2 importer also accepts legacy schema-version-1 files and
+applies the legacy trust downgrade (imported revisions land as
+`candidate`/`unverified`). Pass `--schema-version 1` to `export` to write the
+legacy format, or to `import` to force the legacy v1 importer. The
+`service.export_jsonl` and `service.import_jsonl` methods keep that legacy v1
+behavior for direct callers; both importers apply the deletion ledger (live,
+supplied, or configured) so forgotten objects are never reactivated.
 
 ## Index maintenance
 
@@ -318,6 +399,37 @@ either request bucket, and registration has its own limiter.
 | Global requests | `requests_per_minute_global`, `request_burst_global` | 6000 per minute, burst 1000 |
 | Registration | `registration_per_minute_per_source`, `registration_per_minute_global` | 10 per source, 60 globally |
 | Candidate writes | `candidate_writes_per_hour`, `candidate_writes_per_hour_global` | 20 per agent, 200 globally |
+| Checkpoint batch | `checkpoint_max_items` | 3 items |
+| Change feed | `change_event_retention_s`, `watermark_ttl_s` | 30 days each |
+| Task notes | `task_note_max_bytes`, `task_note_ttl_s` | 1000 bytes, 14 days |
+| Statistics suppression | `effective_vote_min_group` | 5 |
+
+## Hardened identity profile
+
+The default configuration targets one trusted operator and terok containers.
+For a deployment with independent authenticated users, set:
+
+```toml
+[identity]
+hardened = true
+auth_provider = "trusted_transport"
+allow_anonymous_enrollment = false
+principal_header = "X-Knowlage-Principal"
+```
+
+In hardened mode the gateway fails closed at startup when the provider is
+missing or unsupported. Registration requires a verified principal from the
+trusted transport, denies anonymous enrollment, stores only a non-reversible
+principal digest in metadata, and grants the least-privilege reader role.
+Existing session expiry and revocation rules still apply. Session secrets,
+principal values, and long-lived credentials are never stored in the database
+or logs. The gateway does not verify transport headers on its own; the
+deployment must terminate a trusted transport that validates principals and
+strips client-supplied spoofed headers.
+
+Document your identity provider, transport protection, access revocation, key
+rotation, and operator audit procedure before enabling hardened mode. The
+default installation is not an isolated multi-tenant deployment.
 
 ## Exposing the gateway beyond loopback
 

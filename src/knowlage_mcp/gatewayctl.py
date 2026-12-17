@@ -15,6 +15,7 @@ from . import PROTOCOL_VERSION, __version__
 from .admin_client import CONFLICT_CODES, AdminClient, AdminError, AdminUnavailable
 from .config import check_config, load_config, show_config
 from .models import ErrorCode, ServiceError
+from .stats import render_human
 
 
 def _add_json(parser: argparse.ArgumentParser) -> None:
@@ -117,6 +118,28 @@ def build_parser() -> argparse.ArgumentParser:
     reload_parser = sub.add_parser("reload", help="atomically reload the gateway configuration")
     _add_json(reload_parser)
 
+    knowledge_stats = sub.add_parser("knowledge-stats", help="show aggregate knowledge statistics")
+    knowledge_stats.add_argument("--days", type=int, default=30, help="window in days (1..365)")
+    knowledge_stats.add_argument("--format", choices=["json", "human"], default="human", help="output format")
+    knowledge_stats.add_argument(
+        "--namespace", action="append", default=None, help="restrict to a namespace (repeatable)"
+    )
+    _add_json(knowledge_stats)
+
+    review = sub.add_parser("review", help="review queue operations")
+    review_sub = review.add_subparsers(dest="review_command", required=True)
+    requeue = review_sub.add_parser("requeue", help="requeue an exhausted or failed review job")
+    requeue.add_argument("job")
+    requeue.add_argument("--reason", default=None, help="audited requeue reason")
+    _add_json(requeue)
+
+    topic = sub.add_parser("topic", help="topic summary operations")
+    topic_sub = topic.add_subparsers(dest="topic_command", required=True)
+    topic_rebuild = topic_sub.add_parser("rebuild", help="rebuild a topic summary")
+    topic_rebuild.add_argument("topic")
+    topic_rebuild.add_argument("--namespace", default=None)
+    _add_json(topic_rebuild)
+
     backup = sub.add_parser("backup", help="create, verify, restore, or prune snapshots")
     backup_sub = backup.add_subparsers(dest="backup_command", required=True)
     _add_json(backup_sub.add_parser("create", help="create a snapshot"))
@@ -126,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore = backup_sub.add_parser("restore", help="restore a snapshot into a new directory")
     restore.add_argument("snapshot")
     restore.add_argument("--destination", required=True)
+    restore.add_argument("--ledger", default=None, help="extra independently retained deletion ledger")
     _add_json(restore)
     prune = backup_sub.add_parser("prune", help="prune snapshots using the retention policy")
     prune.add_argument("--keep-daily", type=int, default=None, help="daily snapshots to keep")
@@ -136,11 +160,26 @@ def build_parser() -> argparse.ArgumentParser:
     export = sub.add_parser("export", help="export JSONL")
     export.add_argument("--namespace", default=None)
     export.add_argument("--output", required=True)
+    export.add_argument(
+        "--schema-version",
+        type=int,
+        choices=[1, 2],
+        default=None,
+        help="JSONL schema version (default: 2, compact memory v2)",
+    )
     _add_json(export)
 
     import_parser = sub.add_parser("import", help="import JSONL")
     import_parser.add_argument("file")
     import_parser.add_argument("--dry-run", action="store_true")
+    import_parser.add_argument(
+        "--schema-version",
+        type=int,
+        choices=[1, 2],
+        default=None,
+        help="force legacy v1 import semantics with 1 (default: auto-detect via v2 importer)",
+    )
+    import_parser.add_argument("--ledger", default=None, help="extra independently retained deletion ledger")
     _add_json(import_parser)
 
     index = sub.add_parser("index", help="index maintenance")
@@ -285,6 +324,34 @@ def _dispatch(args: argparse.Namespace) -> int:
             client.watch(on_event)
         except KeyboardInterrupt:
             return 130
+        return 0
+
+    if command == "knowledge-stats":
+        data = client.call(
+            "knowledge.stats",
+            {"days": int(args.days), "namespaces": list(args.namespace or [])},
+        )
+        if args.json or args.format == "json":
+            _emit(data, True)
+        else:
+            print(render_human(data))
+        return 0
+
+    if command == "review":
+        if args.review_command == "requeue":
+            reason = args.reason if args.reason is not None else "operator requeue"
+            _emit(client.call("review.requeue", {"job_id": args.job, "reason": reason}), args.json)
+        return 0
+
+    if command == "topic":
+        if args.topic_command == "rebuild":
+            _emit(
+                client.call(
+                    "topic.rebuild",
+                    {"topic_id": args.topic, "namespace": args.namespace},
+                ),
+                args.json,
+            )
         return 0
 
     if command == "status":
@@ -432,7 +499,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         else:
             data = client.call(
                 "backup.restore",
-                {"path": args.snapshot, "destination": args.destination},
+                {
+                    "path": args.snapshot,
+                    "destination": args.destination,
+                    "ledger": args.ledger,
+                },
             )
             if args.json:
                 _emit(data, True)
@@ -442,14 +513,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if command == "export":
-        _emit(
-            client.call("export", {"namespace": args.namespace, "path": args.output}),
-            args.json,
-        )
+        export_args: dict[str, Any] = {"namespace": args.namespace, "path": args.output}
+        if args.schema_version is not None:
+            export_args["schema_version"] = args.schema_version
+        _emit(client.call("export", export_args), args.json)
         return 0
 
     if command == "import":
-        data = client.call("import", {"path": args.file, "dry_run": bool(args.dry_run)})
+        import_args: dict[str, Any] = {"path": args.file, "dry_run": bool(args.dry_run)}
+        if args.schema_version is not None:
+            import_args["schema_version"] = args.schema_version
+        if args.ledger is not None:
+            import_args["ledger"] = args.ledger
+        data = client.call("import", import_args)
         _emit(data, args.json)
         return 0
 
@@ -655,7 +731,7 @@ def _dispatch_config(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    as_json = bool(getattr(args, "json", False))
+    as_json = bool(getattr(args, "json", False)) or getattr(args, "format", None) == "json"
     try:
         return _dispatch(args)
     except AdminUnavailable as exc:

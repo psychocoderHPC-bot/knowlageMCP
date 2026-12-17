@@ -46,6 +46,7 @@ dev = [
   "mypy>=1.10",
   "reuse[charset-normalizer]>=4.0",
   "build>=1.2",
+  "hatchling>=1.27",
 ]
 
 [project.scripts]
@@ -58,6 +59,10 @@ Homepage = "https://github.com/psychocoderHPC-bot/knowlageMCP"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/knowlage_mcp"]
+artifacts = [
+  "src/knowlage_mcp/resources/SKILL.md",
+  "src/knowlage_mcp/resources/mentor.md",
+]
 
 [tool.hatch.build.targets.sdist]
 include = [

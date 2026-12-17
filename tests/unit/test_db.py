@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import subprocess
 import sys
@@ -38,6 +39,31 @@ def test_migrations_idempotent_and_schema_version(db: Database) -> None:
     assert db.migrate() == MAX_VERSION
     assert db.schema_version() == MAX_VERSION
     assert [version for version, _, _ in MIGRATIONS] == sorted(version for version, _, _ in MIGRATIONS)
+
+
+def test_migrations_1_to_3_are_append_only_golden() -> None:
+    """Applied migrations 1-3 are immutable; only migration 4 remains mutable."""
+    expected = {
+        1: (
+            "initial schema: identity, knowledge, evidence, review, audit, FTS5",
+            "257977e19195362d7ec21cc2666b0645081b464eb8804cc0b16fb834ae029eb9",
+        ),
+        2: (
+            "optional vector generations, derived index state, extraction proposals",
+            "d93949cfe1a582577a90fd16a647c07e32ea7bf9221787b3d95401d55cf57937",
+        ),
+        3: (
+            "persist the caller-supplied name of an attached evidence object",
+            "b417c24af60f05bf2d6f5810fd1a50cd98177f3d13563b479280c7522bd883d1",
+        ),
+    }
+    by_version = {version: (description, script) for version, description, script in MIGRATIONS}
+    for version, (description, digest) in expected.items():
+        assert version in by_version
+        actual_description, script = by_version[version]
+        assert actual_description == description
+        assert hashlib.sha256(script.encode("utf-8")).hexdigest() == digest
+    assert any(version > 3 for version in by_version)
 
 
 def test_expected_tables_and_indices_exist(db: Database) -> None:

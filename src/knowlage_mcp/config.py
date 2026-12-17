@@ -40,6 +40,7 @@ _IDENTITY_DURATION_FIELDS = (
     "mentor_request_lifetime",
     "mentor_approved_lifetime",
     "child_ticket_lifetime",
+    "session_touch_interval",
 )
 
 
@@ -110,14 +111,35 @@ class StorageConfig(_Section):
     runtime_socket: Path = Field(default_factory=lambda: runtime_dir() / "admin.sock")
     evidence_quota_bytes: int = 1073741824
     database_soft_limit_bytes: int = 1073741824
+    #: Optional independently retained deletion ledger (JSONL or JSON array).
+    deletion_ledger_path: Path | None = None
+    #: Snapshot an existing older-schema database before migrating it.
+    migration_backup_before_upgrade: bool = True
+    #: Optional local off-host backup copy destination (no network transport).
+    offhost_backup_dir: Path | None = None
+    #: SQLite concurrency and cache tuning for concurrent readers plus writer.
+    sqlite_busy_timeout_ms: int = 10000
+    sqlite_wal_autocheckpoint_pages: int = 10000
+    sqlite_cache_size_kib: int = 16384
+    sqlite_mmap_size_bytes: int = 268435456
+    sqlite_journal_size_limit_bytes: int = 67108864
+    sqlite_busy_poll_max_ms: int = 10
 
 
 class IdentityConfig(_Section):
     initial_namespace: str = "shared"
     personal_namespace: str = "personal"
     allow_self_registration: bool = True
+    #: Hardened identity profile: fail closed unless a verified transport is configured.
+    hardened: bool = False
+    auth_provider: str = "none"
+    allow_anonymous_enrollment: bool | None = None
+    principal_header: str = "X-Knowlage-Principal"
     session_idle_timeout: DurationSeconds = 28800
     session_absolute_lifetime: DurationSeconds = 86400
+    #: Throttle for persisting sliding session activity; derived idle expiry is
+    #: still checked on every request and capped at a quarter of the idle timeout.
+    session_touch_interval: DurationSeconds = 30
     mentor_request_lifetime: DurationSeconds = 600
     mentor_approved_lifetime: DurationSeconds = 7200
     child_ticket_lifetime: DurationSeconds = 300
@@ -141,17 +163,59 @@ class LimitsConfig(_Section):
     detail_page_bytes: int = 12000
     claim_body_bytes: int = 8192
     evidence_object_bytes: int = 262144
+    change_event_retention_s: int = 2592000
+    watermark_ttl_s: int = 2592000
+    task_note_max_bytes: int = 1000
+    task_note_ttl_s: int = 1209600
+    checkpoint_max_items: int = 3
+    effective_vote_min_group: int = 5
 
 
 class ReviewConfig(_Section):
     lease_seconds: int = 600
     max_attempts: int = 3
     mentor_items_per_session: int = 20
+    starvation_every: int = 10
+    capability_routing: bool = False
+
+
+def _default_ranking_weights() -> dict[str, float]:
+    return {"R": 0.45, "A": 0.20, "E": 0.15, "I": 0.08, "F": 0.07, "U": 0.05}
+
+
+def _default_half_life_days() -> dict[str, int]:
+    return {"service": 2, "host": 30, "performance": 45, "compiler": 90}
 
 
 class RetrievalConfig(_Section):
     include_candidates: bool = True
     backend: str = "fts5"
+    #: Default budget for compact startup context and the hard response cap.
+    startup_bytes: int = 2000
+    compact_search_bytes: int = 2400
+    compact_max_results: int = 5
+    max_bytes: int = 8000
+    max_results: int = 10
+    #: Deterministic ranking parameters (versioned so tuning is auditable).
+    rrf_k: int = 60
+    scoring_version: str = "v2.1"
+    weights: dict[str, float] = Field(default_factory=_default_ranking_weights)
+    half_life_days: dict[str, int] = Field(default_factory=_default_half_life_days)
+    semantic_timeout_s: float = 1.5
+    semantic_min_score: float = 0.15
+    #: Identifier/document-frequency gating (spec 4.1(4)). A query identifier
+    #: is distinctive when its revision document frequency is at most
+    #: ``max(identifier_rare_min, ceil(identifier_rare_factor * entries))``.
+    identifier_rare_factor: float = 0.005
+    identifier_rare_min: int = 8
+    #: Minimum fraction of meaningful query tokens for the coverage lane.
+    match_coverage_min: float = 0.5
+    #: Bounded work ceiling per search lane and minimum lane pool size.
+    work_ceiling: int = 200
+    lane_pool_min: int = 50
+    #: Compact page snapshots are server-side, bounded, and expiring.
+    page_cursor_ttl_s: int = 1800
+    page_cursor_max: int = 256
 
 
 class BackupConfig(_Section):
@@ -162,6 +226,14 @@ class BackupConfig(_Section):
 
 class LoggingConfig(_Section):
     level: str = "INFO"
+
+
+class TelemetryConfig(_Section):
+    """In-memory aggregation and periodic flush for operator counters."""
+
+    flush_interval_s: float = 2.0
+    max_pending_events: int = 4096
+    max_pending_buckets: int = 1024
 
 
 #: Namespace kinds whose text must not leave the host without explicit consent.
@@ -348,6 +420,7 @@ class Config(BaseModel):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     backup: BackupConfig = Field(default_factory=BackupConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     integrations: IntegrationsConfig = Field(default_factory=IntegrationsConfig)
 
     def to_toml_dict(self) -> dict[str, Any]:
@@ -355,6 +428,13 @@ class Config(BaseModel):
         data: dict[str, Any] = self.model_dump()
         for key in ("database", "evidence_dir", "backup_dir", "runtime_socket"):
             data["storage"][key] = str(getattr(self.storage, key))
+        for key in ("deletion_ledger_path", "offhost_backup_dir"):
+            if data["storage"].get(key) is None:
+                data["storage"].pop(key, None)
+            else:
+                data["storage"][key] = str(getattr(self.storage, key))
+        if data["identity"].get("allow_anonymous_enrollment") is None:
+            data["identity"].pop("allow_anonymous_enrollment", None)
         for key in _IDENTITY_DURATION_FIELDS:
             data["identity"][key] = format_duration(int(data["identity"][key]))
         return data
@@ -407,6 +487,13 @@ def resolve_paths(config: Config) -> Config:
         if not expanded.is_absolute():
             expanded = Path.cwd() / expanded
         setattr(resolved.storage, key, expanded.resolve())
+    for key in ("deletion_ledger_path", "offhost_backup_dir"):
+        raw = getattr(resolved.storage, key)
+        if raw is not None:
+            expanded = Path(raw).expanduser()
+            if not expanded.is_absolute():
+                expanded = Path.cwd() / expanded
+            setattr(resolved.storage, key, expanded.resolve())
     return resolved
 
 
@@ -463,6 +550,35 @@ def validate_config(config: Config) -> list[str]:
     check(storage.evidence_dir != storage.backup_dir, "storage.evidence_dir and backup_dir must differ")
     check(storage.evidence_quota_bytes > 0, "storage.evidence_quota_bytes must be positive")
     check(storage.database_soft_limit_bytes > 0, "storage.database_soft_limit_bytes must be positive")
+    check(storage.sqlite_busy_timeout_ms > 0, "storage.sqlite_busy_timeout_ms must be positive")
+    check(
+        storage.sqlite_wal_autocheckpoint_pages >= 0,
+        "storage.sqlite_wal_autocheckpoint_pages must not be negative",
+    )
+    check(storage.sqlite_cache_size_kib > 0, "storage.sqlite_cache_size_kib must be positive")
+    check(storage.sqlite_mmap_size_bytes >= 0, "storage.sqlite_mmap_size_bytes must not be negative")
+    check(
+        storage.sqlite_journal_size_limit_bytes >= 0,
+        "storage.sqlite_journal_size_limit_bytes must not be negative",
+    )
+    check(
+        storage.sqlite_busy_poll_max_ms >= 0,
+        "storage.sqlite_busy_poll_max_ms must not be negative",
+    )
+    for key in ("deletion_ledger_path", "offhost_backup_dir"):
+        value = getattr(storage, key)
+        if value is not None:
+            check(value.is_absolute(), f"storage.{key} must be an absolute path")
+    if storage.deletion_ledger_path is not None:
+        check(
+            not storage.deletion_ledger_path.is_dir(),
+            "storage.deletion_ledger_path must not point at an existing directory",
+        )
+    if storage.offhost_backup_dir is not None:
+        check(
+            not storage.offhost_backup_dir.is_file(),
+            "storage.offhost_backup_dir must not point at an existing file",
+        )
 
     identity = config.identity
     check(bool(identity.initial_namespace), "identity.initial_namespace must not be empty")
@@ -478,6 +594,21 @@ def validate_config(config: Config) -> list[str]:
         "identity.session_idle_timeout must not exceed session_absolute_lifetime",
     )
     check(identity.max_sessions > 0, "identity.max_sessions must be positive")
+    check(identity.session_touch_interval >= 0, "identity.session_touch_interval must not be negative")
+    check(
+        identity.auth_provider.strip().lower() in {"none", "trusted_transport"},
+        "identity.auth_provider must be 'none' or 'trusted_transport'",
+    )
+    check(bool(identity.principal_header.strip()), "identity.principal_header must not be empty")
+    if identity.hardened:
+        check(
+            identity.auth_provider.strip().lower() == "trusted_transport",
+            "identity.auth_provider must be 'trusted_transport' in hardened mode",
+        )
+        check(
+            identity.allow_anonymous_enrollment is not True,
+            "identity.allow_anonymous_enrollment must not be true in hardened mode",
+        )
 
     limits = config.limits
     for key in (
@@ -494,6 +625,12 @@ def validate_config(config: Config) -> list[str]:
         "detail_page_bytes",
         "claim_body_bytes",
         "evidence_object_bytes",
+        "change_event_retention_s",
+        "watermark_ttl_s",
+        "task_note_max_bytes",
+        "task_note_ttl_s",
+        "checkpoint_max_items",
+        "effective_vote_min_group",
     ):
         check(getattr(limits, key) > 0, f"limits.{key} must be positive")
     check(
@@ -525,14 +662,68 @@ def validate_config(config: Config) -> list[str]:
     check(review.lease_seconds > 0, "review.lease_seconds must be positive")
     check(review.max_attempts >= 1, "review.max_attempts must be at least 1")
     check(review.mentor_items_per_session >= 0, "review.mentor_items_per_session must not be negative")
+    check(review.starvation_every >= 0, "review.starvation_every must not be negative")
 
-    check(config.retrieval.backend == "fts5", "retrieval.backend must be 'fts5' in this release")
+    retrieval = config.retrieval
+    check(retrieval.backend == "fts5", "retrieval.backend must be 'fts5' in this release")
+    check(
+        retrieval.startup_bytes > 0 and retrieval.compact_search_bytes > 0,
+        "retrieval compact budgets must be positive",
+    )
+    check(
+        retrieval.max_bytes >= max(retrieval.startup_bytes, retrieval.compact_search_bytes),
+        "retrieval.max_bytes must be at least the compact budgets",
+    )
+    check(
+        retrieval.max_bytes <= 8000,
+        "retrieval.max_bytes must be at most the documented hard maximum 8000",
+    )
+    check(
+        1 <= retrieval.compact_max_results <= retrieval.max_results,
+        "retrieval.compact_max_results must be between 1 and retrieval.max_results",
+    )
+    check(
+        retrieval.max_results <= 10,
+        "retrieval.max_results must be at most the documented hard maximum 10",
+    )
+    check(retrieval.rrf_k >= 1, "retrieval.rrf_k must be positive")
+    check(bool(retrieval.scoring_version), "retrieval.scoring_version must not be empty")
+    required_weights = ("R", "A", "E", "I", "F", "U")
+    for key in required_weights:
+        value = retrieval.weights.get(key, retrieval.weights.get(key.lower()))
+        check(
+            isinstance(value, (int, float)) and 0.0 <= float(value) <= 1.0,
+            f"retrieval.weights.{key} must be between 0 and 1",
+        )
+    weight_sum = sum(
+        float(retrieval.weights.get(key, retrieval.weights.get(key.lower(), 0.0))) for key in required_weights
+    )
+    check(0.99 <= weight_sum <= 1.01, "retrieval.weights must sum to 1.0 within 0.01")
+    for key in ("service", "host", "performance", "compiler"):
+        check(
+            int(retrieval.half_life_days.get(key, 0)) > 0,
+            f"retrieval.half_life_days.{key} must be positive",
+        )
+    check(retrieval.semantic_timeout_s > 0, "retrieval.semantic_timeout_s must be positive")
+    check(
+        0.0 <= retrieval.semantic_min_score <= 1.0,
+        "retrieval.semantic_min_score must be between 0 and 1",
+    )
+    check(retrieval.work_ceiling > 0, "retrieval.work_ceiling must be positive")
+    check(retrieval.lane_pool_min > 0, "retrieval.lane_pool_min must be positive")
+    check(retrieval.page_cursor_ttl_s > 0, "retrieval.page_cursor_ttl_s must be positive")
+    check(retrieval.page_cursor_max > 0, "retrieval.page_cursor_max must be positive")
     check(config.backup.keep_daily >= 0, "backup.keep_daily must not be negative")
     check(config.backup.keep_weekly >= 0, "backup.keep_weekly must not be negative")
     check(
         config.logging.level.upper() in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"},
         "logging.level must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL",
     )
+
+    telemetry = config.telemetry
+    check(telemetry.flush_interval_s > 0, "telemetry.flush_interval_s must be positive")
+    check(telemetry.max_pending_events > 0, "telemetry.max_pending_events must be positive")
+    check(telemetry.max_pending_buckets > 0, "telemetry.max_pending_buckets must be positive")
 
     integrations = config.integrations
     embedding = integrations.embedding
@@ -756,9 +947,16 @@ _SECTION_COMMENTS = {
     "identity": "Registration, session lifetimes (durations such as 8h), and namespace defaults.",
     "limits": "Hard request, search, and write budgets enforced by the service layer.",
     "review": "Review queue leases and per-session mentor budget.",
-    "retrieval": "Search backend selection for this release.",
+    "retrieval": (
+        "Search backend, compact byte/token budgets, deterministic ranking weights and seed "
+        "half-lives, and bounded page snapshots."
+    ),
     "backup": "Retention for scheduled online SQLite backups.",
     "logging": "Log verbosity. Logs never contain session tokens or evidence content.",
+    "telemetry": (
+        "In-memory counter aggregation flushed periodically by the service; counts are "
+        "also flushed on stats reads and clean shutdown."
+    ),
     "integrations": (
         "Optional semantic/vector layer. Disabled by default; canonical data, ACLs, and review "
         "decisions stay in SQLite. Secrets are referenced by environment variable name only."
@@ -810,6 +1008,7 @@ __all__ = [
     "ReviewConfig",
     "ServerConfig",
     "StorageConfig",
+    "TelemetryConfig",
     "VectorIntegrationConfig",
     "check_config",
     "config_dir",

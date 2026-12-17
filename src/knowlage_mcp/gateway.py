@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
+import inspect
 import json
 import logging
 import signal
@@ -18,7 +20,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -36,32 +37,36 @@ from .backup import prune_backups
 from .config import Config, load_config, validate_config
 from .db import Database, DatabaseLockedError, lock_file
 from .evidence import EvidenceStore
+from .identity import registration_transport_context, trusted_transport_verified
 from .mcp_server import (
     ALL_TOOL_NAMES,
     TOOL_ARG_MODELS,
+    UNAUTHENTICATED_TOOLS,
     build_mcp_server,
     call_tool,
     failure,
     sanitize_evidence_name,
 )
 from .models import ErrorCode, MentorRequest, ServiceError, SessionInfo
-from .policy import readable_namespaces
 from .protocol import (
     HEADER_ACTOR_HANDLE,
     HEADER_EVIDENCE_NAME,
     HEADER_PROTOCOL,
+    HEADER_TRANSPORT_VERIFIED,
     ROUTE_CLOSE,
     ROUTE_ENROLLMENT,
     ROUTE_EVIDENCE,
     ROUTE_EVIDENCE_ITEM,
     ROUTE_HEALTH,
     ROUTE_MENTOR,
+    ROUTE_PROTOCOL,
     ROUTE_REGISTER,
     ROUTE_TOOLS,
     CloseResponse,
     EnrollmentResponse,
     EvidenceUploadResponse,
     MentorHttpRequest,
+    ProtocolResponse,
     RegisterRequest,
     parse_bearer,
     version_compatible,
@@ -82,6 +87,8 @@ _HTTP_STATUS: dict[str, int] = {
     ErrorCode.FORBIDDEN.value: 403,
     ErrorCode.INVALID_ARGUMENT.value: 400,
     ErrorCode.REVISION_CONFLICT.value: 409,
+    ErrorCode.CURSOR_RESTART.value: 409,
+    ErrorCode.STALE_SNAPSHOT.value: 409,
     ErrorCode.RATE_LIMITED.value: 429,
     ErrorCode.BUDGET_EXCEEDED.value: 413,
     ErrorCode.STORAGE_FULL.value: 507,
@@ -402,6 +409,54 @@ class HostOriginMiddleware:
         await self.app(scope, receive, send)
 
 
+class TrustedTransportMiddleware:
+    """Mark transport-verified requests and strip untrusted principal headers.
+
+    In hardened mode the gateway trusts the configured principal header only
+    when the TCP peer is the local trusted transport boundary. Every request
+    has any client-supplied principal or internal marker removed; the internal
+    marker is re-added only for a verified peer. Direct MCP context handlers
+    read the same marker, so HTTP and MCP registration cannot drift.
+    """
+
+    def __init__(self, app: ASGIApp, *, config: Config) -> None:
+        self.app = app
+        self.config = config
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        peer = scope.get("client")
+        peer_host = str(peer[0]) if peer else None
+        trusted = trusted_transport_verified(peer_host, self.config)
+        principal_header = (
+            str(getattr(self.config.identity, "principal_header", "X-Knowlage-Principal") or "")
+            .strip()
+            .lower()
+        )
+        marker = HEADER_TRANSPORT_VERIFIED.lower()
+        filtered: list[tuple[bytes, bytes]] = []
+        for key, value in scope.get("headers", []):
+            try:
+                name = key.decode("latin-1").strip().lower()
+            except UnicodeDecodeError:
+                name = ""
+            if name == marker:
+                continue
+            if name == principal_header and not trusted:
+                continue
+            filtered.append((key, value))
+        if trusted:
+            filtered.append((HEADER_TRANSPORT_VERIFIED.lower().encode("ascii"), b"1"))
+        new_scope = dict(scope)
+        new_scope["headers"] = filtered
+        state = dict(scope.get("state") or {})
+        state["transport_verified"] = trusted
+        new_scope["state"] = state
+        await self.app(new_scope, receive, send)
+
+
 # -- authentication -------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class AuthContext:
@@ -478,6 +533,50 @@ async def _backup_loop(service: KnowledgeService) -> None:
 
 
 # -- app factory -----------------------------------------------------------
+async def _start_background_workers(service: KnowledgeService) -> Any:
+    """Start the Phase F background worker loop when the module is present."""
+    try:
+        module = importlib.import_module(".workers", __package__)
+    except Exception:
+        return None
+    BackgroundWorkers = getattr(module, "BackgroundWorkers", None)
+    if not callable(BackgroundWorkers):
+        return None
+    try:
+        try:
+            workers = BackgroundWorkers(service.config, service)
+        except TypeError:
+            workers = BackgroundWorkers(config=service.config, service=service)
+    except Exception:
+        logger.warning("background workers could not be created", exc_info=True)
+        return None
+    start = getattr(workers, "start", None)
+    if callable(start):
+        try:
+            result = start()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.warning("background workers could not start", exc_info=True)
+            return None
+    service.workers = workers
+    return workers
+
+
+async def _stop_background_workers(service: KnowledgeService, workers: Any) -> None:
+    if workers is None:
+        return
+    stop = getattr(workers, "stop", None)
+    if callable(stop):
+        try:
+            result = stop()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.warning("background workers did not stop cleanly", exc_info=True)
+    service.workers = None
+
+
 def _mcp_transport_security(config: Config) -> TransportSecuritySettings:
     hosts: list[str] = []
     for entry in config.server.allowed_hosts:
@@ -510,6 +609,7 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service.bootstrap()
+        workers = await _start_background_workers(service)
         scheduler = asyncio.create_task(_backup_loop(service), name="knowlageMCP-backup")
         try:
             async with mcp.session_manager.run():
@@ -518,6 +618,7 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
             scheduler.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await scheduler
+            await _stop_background_workers(service, workers)
             service.close()
 
     app = FastAPI(
@@ -555,6 +656,12 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
             }
         )
 
+    @app.get(ROUTE_PROTOCOL)
+    async def protocol_discovery(request: Request) -> JSONResponse:
+        info = _service_of(request).get_protocol_info()
+        payload = ProtocolResponse.model_validate(info.model_dump(mode="json"))
+        return JSONResponse(payload.model_dump(mode="json"))
+
     @app.post(ROUTE_REGISTER)
     async def bridge_register(request: Request, _: ProtocolDep) -> JSONResponse:
         try:
@@ -564,6 +671,13 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
         except (json.JSONDecodeError, ValueError) as exc:
             raise ServiceError(ErrorCode.INVALID_ARGUMENT, "request body must be a JSON object") from exc
         source = request.client.host if request.client is not None else "unknown"
+        config = request.app.state.config
+        transport_verified = bool(getattr(request.state, "transport_verified", False))
+        verified_principal, provider_available = registration_transport_context(
+            request.headers,
+            config,
+            transport_verified=transport_verified,
+        )
         registration = _service_of(request).register(
             mode=body.mode,
             ticket=body.ticket,
@@ -572,6 +686,8 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
             provider=body.provider,
             task=body.task,
             source=source,
+            verified_principal=verified_principal,
+            auth_provider_available=provider_available,
         )
         return JSONResponse(
             {
@@ -617,12 +733,19 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
         return JSONResponse(CloseResponse(closed=bool(result.get("closed", True))).model_dump(mode="json"))
 
     @app.post(ROUTE_TOOLS)
-    async def bridge_tool(tool: str, request: Request, _: ProtocolDep, auth: AuthDep) -> JSONResponse:
+    async def bridge_tool(tool: str, request: Request, _: ProtocolDep) -> JSONResponse:
         if tool not in ALL_TOOL_NAMES or tool not in TOOL_ARG_MODELS:
             return JSONResponse(
                 _envelope_error(ErrorCode.INVALID_ARGUMENT, f"unknown tool: {tool}"),
                 status_code=404,
             )
+        if tool in UNAUTHENTICATED_TOOLS:
+            token = parse_bearer(request.headers.get("authorization"))
+            actor = request.headers.get(HEADER_ACTOR_HANDLE)
+        else:
+            auth = require_auth(request)
+            token = auth.token
+            actor = auth.actor_handle
         try:
             raw = await request.json()
         except (json.JSONDecodeError, ValueError) as exc:
@@ -630,9 +753,26 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
         if not isinstance(raw, dict):
             raise ServiceError(ErrorCode.INVALID_ARGUMENT, "tool arguments must be a JSON object")
         args = dict(raw)
-        if auth.actor_handle and "actor_handle" not in args:
-            args["actor_handle"] = auth.actor_handle
-        envelope = await call_tool(_service_of(request), tool, args, auth.token)
+        if actor and "actor_handle" not in args:
+            args["actor_handle"] = actor
+        verified_principal: str | None = None
+        provider_available: bool | None = None
+        if tool == "register_agent":
+            config = request.app.state.config
+            transport_verified = bool(getattr(request.state, "transport_verified", False))
+            verified_principal, provider_available = registration_transport_context(
+                request.headers,
+                config,
+                transport_verified=transport_verified,
+            )
+        envelope = await call_tool(
+            _service_of(request),
+            tool,
+            args,
+            token,
+            verified_principal=verified_principal,
+            auth_provider_available=provider_available,
+        )
         headers: dict[str, str] = {}
         if envelope["ok"]:
             return JSONResponse(envelope)
@@ -650,7 +790,7 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
         media_type = request.headers.get("content-type") or "application/octet-stream"
         name = sanitize_evidence_name(request.headers.get(HEADER_EVIDENCE_NAME))
         payload = await request.body()
-        record = _service_of(request).evidence.put(payload, media_type, name=name)
+        record = _service_of(request).store_evidence(auth.session, payload, media_type, name=name)
         return JSONResponse(
             EvidenceUploadResponse(
                 evidence_id=record.evidence_id,
@@ -663,13 +803,14 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
     @app.get(ROUTE_EVIDENCE_ITEM)
     async def evidence_download(evidence_id: str, request: Request, auth: AuthDep) -> Response:
         service = _service_of(request)
-        media_type = _evidence_media_type(service, auth.session, evidence_id)
+        media_type = service.authorize_evidence_download(auth.session, evidence_id)
         payload = service.evidence.get(evidence_id)
         return Response(content=payload, media_type=media_type)
 
     # The MCP Starlette app is mounted last so registered routes win.
     app.mount("/", mcp_app)
 
+    app.add_middleware(TrustedTransportMiddleware, config=config)
     app.add_middleware(
         HostOriginMiddleware,
         allowed_hosts=list(config.server.allowed_hosts),
@@ -686,27 +827,8 @@ def create_app(config: Config, service: KnowledgeService) -> FastAPI:
 
 
 def _evidence_media_type(service: KnowledgeService, session: SessionInfo, evidence_id: str) -> str:
-    """Return the stored media type, or hide referenced evidence from outsiders."""
-    conn = service.db.connect()
-    row = conn.execute(
-        "SELECT media_type, revision_id FROM evidence_objects WHERE evidence_id = ?",
-        (evidence_id,),
-    ).fetchone()
-    if row is None:
-        return "application/octet-stream"
-    revision_id = row["revision_id"]
-    if revision_id is not None:
-        namespace_row = conn.execute(
-            "SELECT e.namespace FROM entry_revisions r JOIN entries e ON e.entry_id = r.entry_id "
-            "WHERE r.revision_id = ?",
-            (str(revision_id),),
-        ).fetchone()
-        if namespace_row is not None:
-            readable = readable_namespaces(conn, session.agent_id, datetime.now(UTC))
-            if str(namespace_row["namespace"]) not in readable:
-                raise ServiceError(ErrorCode.NOT_FOUND, "evidence object not found")
-    media = row["media_type"]
-    return str(media) if media else "application/octet-stream"
+    """Compatibility wrapper for the service-side evidence download ACL."""
+    return service.authorize_evidence_download(session, evidence_id)
 
 
 # -- process runner --------------------------------------------------------
@@ -818,6 +940,7 @@ __all__ = [
     "BodyLimitMiddleware",
     "HostOriginMiddleware",
     "RequestContextMiddleware",
+    "TrustedTransportMiddleware",
     "create_app",
     "host_allowed",
     "http_status_for",
