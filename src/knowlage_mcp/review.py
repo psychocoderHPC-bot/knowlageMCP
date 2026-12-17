@@ -368,29 +368,71 @@ class ReviewManager:
                 capabilities.add(f"{dimension}:{str(value).strip().casefold()}")
         return capabilities
 
-    def _declared_capabilities(self, conn: sqlite3.Connection, agent_id: str, namespace: str) -> set[str]:
-        rows = conn.execute(
-            "SELECT scopes FROM mentor_requests WHERE agent_id = ? AND namespace = ? AND state = 'approved'",
+    def _declared_capabilities(
+        self,
+        conn: sqlite3.Connection,
+        agent_id: str,
+        namespace: str,
+        at: datetime | None = None,
+    ) -> set[str]:
+        # Capabilities are only trusted while the mentor grant backing them is
+        # live. An expired or revoked mentor grant can still leave the agent a
+        # plain reviewer role, so checking the grant must not rely on the state
+        # recorded on an old enrollment request alone. Scopes come from the
+        # current (latest approved) request, so a narrowed re-approval drops
+        # capabilities granted by an earlier request.
+        when = at or self._now()
+        if not can_mentor(conn, agent_id, namespace, when):
+            return set()
+        live_grant = conn.execute(
+            "SELECT created_at FROM grants WHERE agent_id = ? AND namespace = ? "
+            "AND role IN ('mentor', 'operator') AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY created_at DESC LIMIT 1",
+            (agent_id, namespace, iso(when)),
+        ).fetchone()
+        if live_grant is None:
+            return set()
+        row = conn.execute(
+            "SELECT scopes, decided_at, created_at FROM mentor_requests "
+            "WHERE agent_id = ? AND namespace = ? AND state = 'approved' "
+            "ORDER BY COALESCE(decided_at, created_at) DESC, created_at DESC LIMIT 1",
             (agent_id, namespace),
-        ).fetchall()
+        ).fetchone()
+        if row is None:
+            return set()
+        approved_at = row["decided_at"] or row["created_at"]
+        if parse_iso(str(approved_at)) < parse_iso(str(live_grant["created_at"])):
+            return set()
+        try:
+            scopes = json.loads(str(row["scopes"]))
+        except (TypeError, ValueError):
+            return set()
+        if not isinstance(scopes, list):
+            return set()
         capabilities: set[str] = set()
-        for row in rows:
-            try:
-                scopes = json.loads(str(row["scopes"]))
-            except (TypeError, ValueError):
+        for raw in scopes:
+            scope = str(raw).strip().casefold()
+            if not scope or scope in {"review", "publish", "operator"}:
                 continue
-            if not isinstance(scopes, list):
-                continue
-            for raw in scopes:
-                scope = str(raw).strip().casefold()
-                if not scope or scope in {"review", "publish", "operator"}:
-                    continue
-                if ":" in scope:
-                    prefix, value = scope.split(":", 1)
-                    if prefix in {"capability", "requires"}:
-                        scope = value
-                capabilities.add(scope)
+            if ":" in scope:
+                prefix, value = scope.split(":", 1)
+                if prefix in {"capability", "requires"}:
+                    scope = value
+            capabilities.add(scope)
         return capabilities
+
+    @staticmethod
+    def _capability_satisfied(required: str, declared: set[str]) -> bool:
+        if required in declared:
+            return True
+        if ":" in required:
+            # ``backend:cuda`` from a revision scope is satisfied by an
+            # unqualified ``cuda`` declared as ``capability:cuda``.
+            return required.split(":", 1)[1] in declared
+        # ``requires:gcc-15`` is satisfied by a qualified declaration such as
+        # ``compiler:gcc-15`` or ``requires:gcc-15`` (normalized to gcc-15).
+        return any(":" in capability and capability.split(":", 1)[1] == required for capability in declared)
 
     def _capability_compatible(
         self,
@@ -403,7 +445,143 @@ class ReviewManager:
         required = self._required_capabilities(conn, revision_id)
         if not required:
             return True
-        return required.issubset(declared)
+        return all(self._capability_satisfied(token, declared) for token in required)
+
+    def _available_job_rows(self, conn: sqlite3.Connection, at: datetime) -> list[sqlite3.Row]:
+        return conn.execute(
+            """
+            SELECT j.job_id FROM review_jobs j
+            JOIN entries e ON e.entry_id = j.entry_id
+            JOIN entry_revisions r ON r.revision_id = j.revision_id
+            WHERE j.attempts < ?
+              AND r.lifecycle IN ('candidate', 'disputed')
+              AND (j.state = 'queued'
+                   OR (j.state = 'leased'
+                       AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= ?)))
+            """,
+            (self.config.review.max_attempts, iso(at)),
+        ).fetchall()
+
+    def _session_items_handled(self, conn: sqlite3.Connection, session: SessionInfo) -> int:
+        """Distinct review jobs this session has leased."""
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT object_id) AS n FROM audit_events "
+            "WHERE action = 'review.lease' AND object_type = 'review_job' "
+            "AND actor_agent_id = ? AND json_extract(details, '$.session_id') = ?",
+            (session.agent_id, session.session_id),
+        ).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def _has_compatible_alternative(
+        self,
+        conn: sqlite3.Connection,
+        session: SessionInfo,
+        filters: ReviewFilters,
+        eligible_namespaces: set[str],
+        at: datetime,
+        declared_by_namespace: dict[str, set[str]],
+        excluded_job_ids: set[str],
+    ) -> bool:
+        for candidate in self._available_job_rows(conn, at):
+            job_id = str(candidate["job_id"])
+            if job_id in excluded_job_ids:
+                continue
+            job = self._select_job(conn, job_id)
+            if job is None:
+                continue
+            eligible, compatible = self._job_eligibility(
+                conn,
+                session,
+                job,
+                filters,
+                eligible_namespaces,
+                at,
+                declared_by_namespace,
+            )
+            if eligible and compatible:
+                return True
+        return False
+
+    @staticmethod
+    def _job_matches_filters(job: sqlite3.Row, filters: ReviewFilters) -> bool:
+        if filters.namespace is not None and str(job["namespace"]) != filters.namespace:
+            return False
+        if filters.kinds and Kind(str(job["kind"])) not in filters.kinds:
+            return False
+        if filters.tags and not set(filters.tags).issubset(set(_row_tags(job["tags"]))):
+            return False
+        if not filters.scope.is_empty():
+            scope = _row_scope(job["scope"])
+            if not scope.satisfies(filters.scope):
+                return False
+        return True
+
+    def _job_eligibility(
+        self,
+        conn: sqlite3.Connection,
+        session: SessionInfo,
+        job: sqlite3.Row,
+        filters: ReviewFilters,
+        eligible_namespaces: set[str],
+        at: datetime,
+        declared_by_namespace: dict[str, set[str]],
+    ) -> tuple[bool, bool]:
+        """Return (eligible, capability_compatible) for one review job."""
+        namespace = str(job["namespace"])
+        if namespace not in eligible_namespaces:
+            return False, False
+        if not self._job_matches_filters(job, filters):
+            return False, False
+        if str(job["author_agent_id"]) == session.agent_id:
+            return False, False
+        if is_own_family(
+            conn,
+            agent_root_id=session.root_agent_id,
+            author_root_id=str(job["author_root_id"]),
+            contributors=str(job["contributors"] or "[]"),
+        ):
+            return False, False
+        if namespace not in declared_by_namespace:
+            declared_by_namespace[namespace] = self._declared_capabilities(
+                conn, session.agent_id, namespace, at
+            )
+        declared = declared_by_namespace[namespace]
+        compatible = self._capability_compatible(
+            conn,
+            session.agent_id,
+            namespace,
+            str(job["revision_id"]),
+            declared,
+        )
+        return True, compatible
+
+    def _release_owned_lease(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        job_id: str,
+        session: SessionInfo,
+        lease_id: str | None,
+        at: datetime,
+        reason: str,
+    ) -> bool:
+        changed = conn.execute(
+            "UPDATE review_jobs SET state = 'queued', lease_owner = NULL, lease_id = NULL, "
+            "lease_expires_at = NULL WHERE job_id = ? AND state = 'leased' "
+            "AND lease_owner = ? AND COALESCE(lease_id, '') = COALESCE(?, '')",
+            (job_id, session.session_id, lease_id),
+        ).rowcount
+        if changed:
+            self._audit(
+                conn,
+                actor=session.agent_id,
+                action="review.lease_released",
+                object_type="review_job",
+                object_id=job_id,
+                details={"reason": reason},
+                at=at,
+            )
+        return changed == 1
 
     def review_next(self, session: SessionInfo, filters: ReviewFilters) -> ReviewJob | None:
         at = self._now()
@@ -418,63 +596,158 @@ class ReviewManager:
             }
             if not eligible_namespaces:
                 return None
-            # Renewing an unexpired lease owned by this session is idempotent.
-            renew = conn.execute(
+            # Re-open leases that lapsed without a submission before renewal or
+            # selection. Expiry never succeeds or consumes an attempt; a job
+            # that already hit the attempt limit is parked as exhausted.
+            conn.execute(
+                "UPDATE review_jobs SET state = CASE WHEN attempts >= ? THEN 'exhausted' ELSE 'queued' END, "
+                "lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL "
+                "WHERE state = 'leased' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                (self.config.review.max_attempts, iso(at)),
+            )
+            declared_by_namespace: dict[str, set[str]] = {}
+            # Renewing an unexpired lease is idempotent only when that lease
+            # still matches this exact request and the reviewer's capability
+            # grant. A session holds at most one lease: any owned lease that
+            # does not match is requeued before another candidate is selected.
+            owned_rows = conn.execute(
                 """
-                SELECT j.job_id, e.namespace, r.lifecycle FROM review_jobs j
-                JOIN entries e ON e.entry_id = j.entry_id
+                SELECT j.job_id FROM review_jobs j
                 JOIN entry_revisions r ON r.revision_id = j.revision_id
                 WHERE j.state = 'leased' AND j.lease_owner = ?
                   AND j.lease_expires_at > ? AND j.attempts < ?
                   AND r.lifecycle IN ('candidate', 'disputed')
+                ORDER BY j.job_id
                 """,
                 (session.session_id, iso(at), self.config.review.max_attempts),
-            ).fetchone()
-            if renew is not None and str(renew["namespace"]) in eligible_namespaces:
+            ).fetchall()
+
+            def renew_lease(job: sqlite3.Row, extras: list[sqlite3.Row]) -> ReviewJob:
+                for extra in extras:
+                    self._release_owned_lease(
+                        conn,
+                        job_id=str(extra["job_id"]),
+                        session=session,
+                        lease_id=extra["lease_id"],
+                        at=at,
+                        reason="review_next request supersedes lease",
+                    )
                 new_expiry = at + timedelta(seconds=lease_seconds)
-                conn.execute(
-                    "UPDATE review_jobs SET lease_expires_at = ? WHERE job_id = ?",
-                    (iso(new_expiry), str(renew["job_id"])),
-                )
-                updated = self._select_job(conn, str(renew["job_id"]))
+                changed = conn.execute(
+                    "UPDATE review_jobs SET lease_expires_at = ? WHERE job_id = ? "
+                    "AND state = 'leased' AND lease_owner = ? "
+                    "AND COALESCE(lease_id, '') = COALESCE(?, '') AND lease_expires_at > ?",
+                    (
+                        iso(new_expiry),
+                        str(job["job_id"]),
+                        session.session_id,
+                        job["lease_id"] or "",
+                        iso(at),
+                    ),
+                ).rowcount
+                if changed != 1:
+                    raise ServiceError(ErrorCode.REVIEW_INELIGIBLE, "review job is no longer available")
+                updated = self._select_job(conn, str(job["job_id"]))
                 assert updated is not None
                 return self._job_model(updated)
 
-            rows = conn.execute(
-                """
-                SELECT j.job_id FROM review_jobs j
-                JOIN entries e ON e.entry_id = j.entry_id
-                JOIN entry_revisions r ON r.revision_id = j.revision_id
-                WHERE j.attempts < ?
-                  AND r.lifecycle IN ('candidate', 'disputed')
-                  AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_expires_at <= ?))
-                """,
-                (self.config.review.max_attempts, iso(at)),
-            ).fetchall()
+            matching_owned: list[sqlite3.Row] = []
+            soft_incompatible_owned: list[sqlite3.Row] = []
+            displaced_owned: list[sqlite3.Row] = []
+            for owned_row in owned_rows:
+                owned_job = self._select_job(conn, str(owned_row["job_id"]))
+                if owned_job is None:
+                    continue
+                eligible, compatible = self._job_eligibility(
+                    conn,
+                    session,
+                    owned_job,
+                    filters,
+                    eligible_namespaces,
+                    at,
+                    declared_by_namespace,
+                )
+                if eligible and compatible:
+                    matching_owned.append(owned_job)
+                elif eligible:
+                    soft_incompatible_owned.append(owned_job)
+                else:
+                    displaced_owned.append(owned_job)
+            if matching_owned:
+                return renew_lease(
+                    matching_owned[0],
+                    [*matching_owned[1:], *soft_incompatible_owned, *displaced_owned],
+                )
+
+            budget = int(getattr(self.config.review, "mentor_items_per_session", 0) or 0)
+
+            def budget_exhausted() -> bool:
+                return budget > 0 and self._session_items_handled(conn, session) >= budget
+
+            skipped_job_ids: set[str] = set()
+            if soft_incompatible_owned:
+                if budget_exhausted():
+                    # Renewals are free: at the cap no new compatible
+                    # alternative can be leased, so keep the held lease rather
+                    # than releasing it and returning an empty queue.
+                    return renew_lease(
+                        soft_incompatible_owned[0],
+                        [*soft_incompatible_owned[1:], *displaced_owned],
+                    )
+                held_ids = {str(job["job_id"]) for job in soft_incompatible_owned}
+                has_compatible_alternative = self._has_compatible_alternative(
+                    conn,
+                    session,
+                    filters,
+                    eligible_namespaces,
+                    at,
+                    declared_by_namespace,
+                    excluded_job_ids=held_ids,
+                )
+                if not has_compatible_alternative:
+                    # Soft capability routing must not churn the lease of a
+                    # lone incompatible item: keep the same lease_id and renew.
+                    return renew_lease(
+                        soft_incompatible_owned[0],
+                        [*soft_incompatible_owned[1:], *displaced_owned],
+                    )
+                skipped_job_ids = held_ids
+
+            # Requeue non-matching held leases before the budget check so a
+            # session at the cap still releases its old lease; selection then
+            # either continues within budget or returns an empty queue.
+            for displaced in [*soft_incompatible_owned, *displaced_owned]:
+                self._release_owned_lease(
+                    conn,
+                    job_id=str(displaced["job_id"]),
+                    session=session,
+                    lease_id=displaced["lease_id"],
+                    at=at,
+                    reason="review_next request supersedes lease",
+                )
+
+            if budget_exhausted():
+                return None
+
+            rows = self._available_job_rows(conn, at)
             scored: list[tuple[sqlite3.Row, float, bool, int, str]] = []
-            declared_by_namespace: dict[str, set[str]] = {}
             for candidate in rows:
-                job = self._select_job(conn, str(candidate["job_id"]))
+                job_id_candidate = str(candidate["job_id"])
+                if job_id_candidate in skipped_job_ids:
+                    continue
+                job = self._select_job(conn, job_id_candidate)
                 if job is None:
                     continue
-                namespace = str(job["namespace"])
-                if namespace not in eligible_namespaces:
-                    continue
-                if str(job["author_agent_id"]) == session.agent_id:
-                    continue
-                if is_own_family(
+                eligible, compatible = self._job_eligibility(
                     conn,
-                    agent_root_id=session.root_agent_id,
-                    author_root_id=str(job["author_root_id"]),
-                    contributors=str(job["contributors"] or "[]"),
-                ):
-                    continue
-                if filters.kinds and Kind(str(job["kind"])) not in filters.kinds:
-                    continue
-                if filters.tags and not set(filters.tags).issubset(set(_row_tags(job["tags"]))):
-                    continue
-                scope = _row_scope(job["scope"])
-                if not filters.scope.is_empty() and not scope.satisfies(filters.scope):
+                    session,
+                    job,
+                    filters,
+                    eligible_namespaces,
+                    at,
+                    declared_by_namespace,
+                )
+                if not eligible:
                     continue
                 age_hours = max(0.0, (at - parse_iso(str(job["created_at"]))).total_seconds() / 3600.0)
                 priority = self._priority(
@@ -486,23 +759,13 @@ class ReviewManager:
                 # would deadlock a single-reviewer deployment before the
                 # attempt budget can run out.
                 deferred = self._already_inconclusive(conn, session.agent_id, str(job["revision_id"]))
-                declared = declared_by_namespace.setdefault(
-                    namespace, self._declared_capabilities(conn, session.agent_id, namespace)
-                )
-                compatible = self._capability_compatible(
-                    conn,
-                    session.agent_id,
-                    namespace,
-                    str(job["revision_id"]),
-                    declared,
-                )
                 scored.append(
                     (
                         job,
                         priority,
                         compatible,
                         1 if deferred else 0,
-                        str(job["job_id"]),
+                        job_id_candidate,
                     )
                 )
             if not scored:
@@ -515,9 +778,13 @@ class ReviewManager:
             starvation_every = int(getattr(self.config.review, "starvation_every", 10) or 0)
             starvation_due = starvation_every > 0 and (lease_count % starvation_every == starvation_every - 1)
             if starvation_due:
+                # Starvation still prefers compatible jobs, then the oldest
+                # waiting item; a lone reviewer can still fall back to an
+                # incompatible job when no compatible candidate exists.
                 scored.sort(
                     key=lambda item: (
                         item[3],
+                        0 if item[2] else 1,
                         str(item[0]["created_at"]),
                         item[4],
                     )
@@ -540,7 +807,8 @@ class ReviewManager:
             changed = conn.execute(
                 "UPDATE review_jobs SET state = 'leased', lease_owner = ?, lease_id = ?, "
                 "lease_expires_at = ?, priority = ? WHERE job_id = ? "
-                "AND (state = 'queued' OR (state = 'leased' AND lease_expires_at <= ?))",
+                "AND (state = 'queued' OR (state = 'leased' "
+                "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))",
                 (
                     session.session_id,
                     lease_id,
@@ -561,6 +829,7 @@ class ReviewManager:
                 details={
                     "revision_id": str(chosen["revision_id"]),
                     "lease_id": lease_id,
+                    "session_id": session.session_id,
                     "starvation_reserved": starvation_due,
                 },
                 at=at,
@@ -577,18 +846,36 @@ class ReviewManager:
         message: str,
         code: ErrorCode,
         actor: str | None,
+        requeue: bool = True,
     ) -> None:
         at = self._now()
         with self.db.transaction() as conn:
             row = conn.execute("SELECT attempts FROM review_jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is not None:
                 attempts = int(row["attempts"]) + 1
-                state = "exhausted" if attempts >= self.config.review.max_attempts else "queued"
-                conn.execute(
-                    "UPDATE review_jobs SET attempts = ?, state = ?, lease_owner = NULL, "
-                    "lease_id = NULL, lease_expires_at = NULL WHERE job_id = ?",
-                    (attempts, state, job_id),
-                )
+                if attempts >= self.config.review.max_attempts:
+                    state = "exhausted"
+                    conn.execute(
+                        "UPDATE review_jobs SET attempts = ?, state = ?, lease_owner = NULL, "
+                        "lease_id = NULL, lease_expires_at = NULL WHERE job_id = ?",
+                        (attempts, state, job_id),
+                    )
+                elif requeue:
+                    state = "queued"
+                    conn.execute(
+                        "UPDATE review_jobs SET attempts = ?, state = ?, lease_owner = NULL, "
+                        "lease_id = NULL, lease_expires_at = NULL WHERE job_id = ?",
+                        (attempts, state, job_id),
+                    )
+                else:
+                    # An owned but expired lease keeps its ownership until the
+                    # next review_next reopens it, so repeated stale submits of
+                    # the same expired lease stay owned-lease expiry failures.
+                    state = "leased"
+                    conn.execute(
+                        "UPDATE review_jobs SET attempts = ? WHERE job_id = ?",
+                        (attempts, job_id),
+                    )
                 self._audit(
                     conn,
                     actor=actor,
@@ -981,15 +1268,10 @@ class ReviewManager:
         job_id = str(job["job_id"])
         entry_id = str(job["entry_id"])
         owner = str(job["lease_owner"] or "")
-        if str(job["state"]) == "leased" and owner not in ("", session.session_id):
-            raise ServiceError(ErrorCode.REVIEW_INELIGIBLE, "the review lease is not held by this session")
         if str(job["state"]) != "leased" or owner != session.session_id:
-            self._fail_attempt(
-                job_id,
-                message="the review lease is not held by this session",
-                code=ErrorCode.REVIEW_INELIGIBLE,
-                actor=session.agent_id,
-            )
+            # A displaced or reopened job no longer holds a lease, so a stale
+            # submit must not charge an attempt against an item nobody reviewed.
+            raise ServiceError(ErrorCode.REVIEW_INELIGIBLE, "the review lease is not held by this session")
         if request.entry_id != str(job["entry_id"]):
             raise ServiceError(ErrorCode.INVALID_ARGUMENT, "submitted entry does not match the leased entry")
         if not request.lease_id or str(job["lease_id"] or "") != request.lease_id:
@@ -1006,6 +1288,7 @@ class ReviewManager:
                 message="the review lease has expired",
                 code=ErrorCode.REVIEW_INELIGIBLE,
                 actor=session.agent_id,
+                requeue=False,
             )
         if request.revision_id != str(job["revision_id"]):
             self._fail_attempt(

@@ -30,11 +30,11 @@ Markers: `integration` (real transports or processes), `security`
 
 ## Inventory
 
-The current suite has 691 tests:
+The current suite has 712 tests:
 
 | Layer | Tests |
 |---|---|
-| `tests/unit` | 524 |
+| `tests/unit` | 545 |
 | `tests/integration` | 60 |
 | `tests/security` | 40 |
 | `tests/quality` | 10 |
@@ -100,7 +100,7 @@ build, and a wheel-install smoke test in a fresh venv outside the tree.
 ## Current acceptance status
 
 The current tree passes all 50 acceptance tests, and every layer is green:
-524 unit, 60 integration, 40 security, 10 quality, and 7 skill-distribution
+545 unit, 60 integration, 40 security, 10 quality, and 7 skill-distribution
 tests pass. `./scripts/check.sh` exits 0 on the current tree: ruff check,
 ruff format, mypy, skill sync, the full pytest run including acceptance,
 the quality corpus, REUSE lint, sdist/wheel build, and the wheel smoke test
@@ -276,7 +276,7 @@ The 10-client p95 was above the 250 ms target on this shared host. The target
 and every timing are informational. The JSON baseline is the machine-readable
 record; rerun on an idle host before comparing numbers. The recorded baseline
 suite passed 401 tests on CPython 3.12.3 and 401 tests on CPython 3.14.7 at
-that historical revision; the current suite has 691 collected tests.
+that historical revision; the current suite has 712 collected tests.
 
 Regenerate the baseline exactly:
 

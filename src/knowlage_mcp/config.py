@@ -176,7 +176,7 @@ class ReviewConfig(_Section):
     max_attempts: int = 3
     mentor_items_per_session: int = 20
     starvation_every: int = 10
-    capability_routing: bool = False
+    capability_routing: bool = True
 
 
 def _default_ranking_weights() -> dict[str, float]:

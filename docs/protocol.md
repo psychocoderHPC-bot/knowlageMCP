@@ -242,7 +242,7 @@ returned.
 | `INVALID_ARGUMENT` | Payload failed validation, unknown key, bad field, or budget below the minimal envelope | Fix the payload; use `details.min_bytes` when present |
 | `REVISION_CONFLICT` | `expected_revision` is stale | Re-read the entry, compare, then submit a fresh proposal only if still needed |
 | `RATE_LIMITED` | Registration or request rate limit | Honor `retry_after_s` with bounded backoff |
-| `BUDGET_EXCEEDED` | Per-hour write budget, mentor item budget, note or evidence byte bound exhausted | Stop or wait for the budget window |
+| `BUDGET_EXCEEDED` | Per-hour write budget, note or evidence byte bound exhausted | Stop or wait for the budget window |
 | `STORAGE_FULL` | Evidence quota or disk space exhausted | Trim evidence or raise the quota; do not retry unchanged |
 | `REVIEW_INELIGIBLE` | Reviewer family, lease, grant, or revision check failed at submission | Do not retry; another eligible reviewer or the operator must act |
 | `BACKEND_UNAVAILABLE` | An optional backend or hardened identity provider is unavailable | Core reads/writes continue unless identity verification is required |

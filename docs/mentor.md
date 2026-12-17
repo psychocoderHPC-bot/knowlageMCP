@@ -61,19 +61,31 @@ narrowest scopes the task needs, usually one shared namespace. A short TTL is
 the norm: a few hours of review work, then revoke or let it expire. Re-approval
 is a fresh decision, not an extension.
 
-When `review.capability_routing = true`, the queue soft-deprioritizes jobs whose
+Capability routing is enabled by default (`review.capability_routing = true`);
+set it to `false` to disable routing. The queue soft-deprioritizes jobs whose
 required capabilities do not match scopes declared at approval. Required
 capabilities come from `requires:*` tags and backend, compiler, or host scope
-values. Declared capabilities use approved scopes such as `capability:cuda` or
-`requires:gcc-15`. Routing is soft, so a lone eligible mentor can still lease
-an unmatched item. Submit `inconclusive` with the missing capability instead of
-pretending to verify it.
+values. Declared capabilities use the current approved scopes such as
+`capability:cuda` or `requires:gcc-15`; an unqualified declaration such as
+`capability:cuda` matches both `requires:cuda` tags and a `backend:cuda` scope.
+Declared capabilities are honored only while the mentor grant is live, and a
+narrowed re-approval replaces earlier scopes. Routing is soft, so a lone
+eligible mentor can still lease an unmatched item and repeated same-filter
+`review_next` calls renew that lease in place. Submit `inconclusive` with the
+missing capability instead of pretending to verify it.
 
 ## Lease etiquette and priority
 
 - `review_next` returns one leased item at a time with a lease
   (`review.lease_seconds`, default 600 s). Take one item, do the work, submit,
   and take the next.
+- Calling `review_next` again with the same filters for a live lease renews
+  that lease. If the request no longer matches the held item through tags,
+  kind, scope, namespace, or capability routing, the old lease is requeued and
+  another matching item is selected; a session never holds two leases at once.
+- A lapsed lease reopens the job without consuming an attempt. Any eligible
+  reviewer can then claim it, and a reconnecting reviewer requesting another
+  category advances to a matching job.
 - Priority tiers run in this order: credible contradictions or harmful feedback
   (`misleading`/`contradicted`), durable user corrections
   (`agent_reported_user` plus instruction or preference), frequently used weak
@@ -85,7 +97,11 @@ pretending to verify it.
 - A lease that expires across a restart re-opens the item. It is not marked
   successful and does not count against the mentor.
 - The per-session budget is `review.mentor_items_per_session` (default 20).
-  After that, `review_next` reports the queue empty for that session.
+  It bounds the number of distinct items a session may lease; renewing an
+  existing lease does not consume it, including a matching or soft-fallback
+  held lease at the cap. A non-matching held lease is requeued before the
+  budget is applied, after which `review_next` reports the queue empty for that
+  session when no new item fits. Set it to `0` to disable the cap.
 - If reproduction or the needed environment is unavailable, submit
   `inconclusive` or let the lease lapse. An `inconclusive` submission requeues
   the item and consumes one of its `review.max_attempts` attempts. At the limit
