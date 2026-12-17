@@ -13,12 +13,15 @@ tests/
   unit/                  no transports, no long sleeps, injectable clock
   integration/           real temporary SQLite, real HTTP transports
   security/              security-boundary regression tests
+  acceptance/            V01-V08, R01-R08, C01-C05, M01-M06, O01-O06 acceptance suite
   fixtures/              synthetic, versioned inputs (no real operational data)
     export_v1.jsonl      golden version 1 JSONL export-format fixture
+  test_skill_distribution.py  packaged skill bytes, sync check, wheel contents
 benchmarks/
-  generate_corpus.py     builds the labelled retrieval corpus
+  generate_corpus.py     builds the legacy corpus and tiered memory-v2 corpora
   run_bench.py           runs retrieval and fault benchmarks
-  corpus_v1.json         the versioned deterministic corpus
+  run_memory_acceptance.py  runs contract, visibility, trust, load, and query-plan gates
+  corpus_v1.json         the versioned deterministic legacy corpus
 ```
 
 Markers: `integration` (real transports or processes), `security`
@@ -27,28 +30,39 @@ Markers: `integration` (real transports or processes), `security`
 
 ## Inventory
 
-The current suite has 401 tests:
+The current suite has 691 tests:
 
 | Layer | Tests |
 |---|---|
-| `tests/unit` | 314 |
-| `tests/integration` | 43 |
+| `tests/unit` | 524 |
+| `tests/integration` | 60 |
 | `tests/security` | 40 |
-| `tests/quality` | 4 |
+| `tests/quality` | 10 |
+| `tests/test_skill_distribution.py` | 7 |
+| `tests/acceptance` | 50 |
 
 Fixtures such as `tests/fixtures/export_v1.jsonl` are inputs, not tests. The
 counts are the observed result of `pytest --collect-only -q`; update them
-when the suite changes. The new integration suites are
+when the suite changes. The spec-v2 unit suites are
+`test_persistence_v2.py`, `test_retrieval_v2.py`, `test_review_topics_v2.py`,
+`test_stats_v2.py`, `test_ops_backup_v2.py`, `test_ops_identity_v2.py`,
+`test_ops_transfer_v2.py`, `test_ops_export_import_wiring.py`,
+`test_ops_workers_v2.py`, and `test_ops_gatewayctl_v2.py`. The spec-v2
+integration suite is
+`tests/integration/test_mcp_v2.py` (tool registry, protocol discovery, HTTP,
+MCP, and stdio parity, cursor restart, task notes, feedback, error mapping,
+and operator statistics). The original integration suites are
 `tests/unit/test_integrations_base.py`, `test_embeddings.py`,
 `test_qdrant.py`, `test_rerank.py`, `test_graphiti.py`, `test_mem0.py`, and
-`test_semantic_retrieval.py` (adapter units over fake transports, hybrid merge
-and ACL re-check, offline fallback), plus
-`tests/integration/test_integrations_admin.py` (gatewayctl admin surface,
-proposals), `tests/integration/test_integrations_http.py` (real-HTTP
-end-to-end hybrid retrieval with a mock Qdrant), and
-`tests/integration/test_integrations_e2e_http.py` (real-HTTP end-to-end
-contract tests over loopback fake Qdrant, embeddings, Graphiti and Mem0
-servers built in `tests/integration/fake_backends.py`).
+`test_semantic_retrieval.py`, plus
+`tests/integration/test_integrations_admin.py`,
+`tests/integration/test_integrations_http.py`, and
+`tests/integration/test_integrations_e2e_http.py`.
+
+Running several test directories in one `pytest` invocation can preload all
+`conftest.py` files under the same module name, so another directory's
+`conftest` may shadow the one a module expects. Run the full suite with
+`pytest -q`, or invoke one directory or one file per command.
 
 ## Running
 
@@ -58,14 +72,17 @@ servers built in `tests/integration/fake_backends.py`).
 
 The script resolves the repository root, creates `.venv` when missing, upgrades
 pip, installs `-e '.[dev]'`, and runs every prescribed check in order: `ruff
-check`, `ruff format --check`, `mypy`, the full `pytest` suite, the quality
-corpus, `reuse lint`, `python -m build`, and a wheel-install smoke test in a
-temporary venv outside the source tree. Set `SKIP_BUILD=1` to skip the build
-and smoke test, or `PYTHON=python3.14` to select another interpreter.
+check`, `ruff format --check`, `mypy`, the skill sync check, the full `pytest`
+suite including acceptance tests, the quality corpus, `reuse lint`,
+`python -m build`, and a wheel-install smoke test in a temporary venv outside
+the source tree. Set `SKIP_BUILD=1` to skip the build and smoke test, or
+`PYTHON=python3.14` to select another interpreter. Acceptance tests are never
+skipped or filtered out of the full run.
 
 Individual steps, after the script has created the environment:
 
 ```bash
+python scripts/sync_skills.py --check
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy src/knowlage_mcp
@@ -76,9 +93,34 @@ Individual steps, after the script has created the environment:
 ```
 
 `pytest` needs the dev extra (`pip install -e '.[dev]'`), which is what the
-script installs. CI (`.github/workflows/ci.yml`) runs the same lint, type and
-test steps on Python 3.11 through 3.14, plus `reuse lint`, a package build, and
-a wheel-install smoke test in a fresh venv outside the tree.
+script installs. CI (`.github/workflows/ci.yml`) runs the same lint, type, skill
+sync, and test steps on Python 3.11 through 3.14, plus `reuse lint`, a package
+build, and a wheel-install smoke test in a fresh venv outside the tree.
+
+## Current acceptance status
+
+The current tree passes all 50 acceptance tests, and every layer is green:
+524 unit, 60 integration, 40 security, 10 quality, and 7 skill-distribution
+tests pass. `./scripts/check.sh` exits 0 on the current tree: ruff check,
+ruff format, mypy, skill sync, the full pytest run including acceptance,
+the quality corpus, REUSE lint, sdist/wheel build, and the wheel smoke test
+all pass.
+
+The memory-v2 reconciliation completed the remaining contract work: migration
+4 carries `parent_topic_id`, `generation`, discovery `claim_norm`, the
+`summary_lines` status alias `ready`, and the `summary_lines.namespace`
+default while accepting `exact`, `explicit`, and `broad` scope modes, plus the
+supplemental schema-4 objects (`page_snapshots`, `entry_identifiers`, the
+`migration_quarantine` view, and their indexes) and a schema-4 heal that
+restores missing objects and repairs missing or empty identifier rows;
+canonical writes invoke registered write hooks inside the transaction and
+configured cursor retention governs expiry; `review_consolidate` resolves both
+topic and review manager entry points; and operator export/import routes
+through the schema-version-2 transfer helpers while legacy v1 service methods
+and explicit `--schema-version 1` remain available.
+
+`docs/testing.md` and CI keep the acceptance suite enabled so regressions run
+against the real gates instead of a weakened command.
 
 ## Unit layer
 
@@ -100,7 +142,10 @@ a wheel-install smoke test in a fresh venv outside the tree.
 - Export format: `tests/fixtures/export_v1.jsonl` is imported (dry-run and
   real), asserted to stay candidate/unverified with its source preserved, then
   exported and re-imported to prove header schema version, stable entry and
-  revision identifiers, and idempotent skips without duplicates.
+  revision identifiers, and idempotent skips without duplicates. Operator
+  wiring tests cover the schema-version-2 round-trip, task-note and counter
+  exclusions, deletion-ledger handling, v1 compatibility, CLI options, and
+  admin client forwarding in `tests/unit/test_ops_export_import_wiring.py`.
 - Reload robustness: an invalid TOML or invalid configuration raises
   `ServiceError` without changing the service or any submodule configuration,
   and a simulated failure during the swap restores every holder to the old
@@ -229,8 +274,9 @@ entries, 5 results and a 4000-byte budget per search):
 
 The 10-client p95 was above the 250 ms target on this shared host. The target
 and every timing are informational. The JSON baseline is the machine-readable
-record; rerun on an idle host before comparing numbers. The full suite passed
-401 tests on CPython 3.12.3 and 401 tests on CPython 3.14.7.
+record; rerun on an idle host before comparing numbers. The recorded baseline
+suite passed 401 tests on CPython 3.12.3 and 401 tests on CPython 3.14.7 at
+that historical revision; the current suite has 691 collected tests.
 
 Regenerate the baseline exactly:
 
@@ -266,6 +312,8 @@ simply makes CI green is not accepted without review.
 
 ```bash
 .venv/bin/python benchmarks/generate_corpus.py   # regenerate corpus_v1.json
+.venv/bin/python benchmarks/generate_corpus.py --tier 1600 --seed 1729 \
+  --out /tmp/tier1600.jsonl --queries-out /tmp/tier1600-queries.json
 .venv/bin/python benchmarks/run_bench.py --entries 10000 --json-out benchmarks/baseline_v1.json
 ```
 
@@ -280,6 +328,40 @@ host measured above that target (see "Measured baseline" above). The number
 stays informational, never a CI gate. Ordinary CI runs deterministic
 query-plan and bounded-work checks, not flaky shared-runner wall-clock gates,
 and a 50-client concurrent correctness and busy-timeout test.
+
+### Memory v2 acceptance benchmark
+
+`benchmarks/run_memory_acceptance.py` drives the real tool dispatcher over
+deterministic 1,600, 10,000, and 100,000-entry tiers. Run the required release
+invocation on a documented idle reference host:
+
+```bash
+.venv/bin/python benchmarks/run_memory_acceptance.py \
+  --sizes 1600 10000 100000 --seed 1729 \
+  --readers 8 --writers 1 --duration 600 \
+  --output memory-acceptance.json
+```
+
+The runner exits 0 when all measured gates pass, 1 when a gate fails, and 2
+when the required memory-v2 tool surface is unavailable (`status: blocked` and
+all affected gates `untested`). It reports Recall@5, precision@5, unanswerable
+false-positive rate, per-category misses, forbidden-scope violations,
+direct-ID and change-feed visibility, trust labels, stale/expired exclusions,
+serialized envelope sizes, p50/p95/p99 read and write latency, throughput, cold
+starts, retries, and SQLite query plans. Release gates on the reference host:
+
+- Recall@5 at least 0.90, precision@5 at least 0.70, unanswerable false-positive
+  rate at most 5%, while keeping the legacy small-corpus gates.
+- At 100,000 entries, p95 compact read under 150 ms and p95 acknowledged write
+  under 250 ms with eight readers and one writer over a ten-minute run.
+- Zero unauthorized disclosures, stale hard-expired results, silent trust
+  upgrades, post-acknowledgement visibility misses, and oversized successful
+  envelopes across at least 1,000 interleaved operations.
+
+The benchmark uses an isolated temporary SQLite database and documents any
+quota overrides in the report. Measured token usage remains `unknown` without a
+representative client tokenizer. A blocked or failed report is never quoted as
+a passing benchmark.
 
 Live end-to-end model evaluation (no memory versus fixed read-only memory
 snapshots on the same task set) is opt-in and budgeted; it uses held-out

@@ -9,6 +9,7 @@ that a frozen instance cannot be mutated through a list reference.
 
 from __future__ import annotations
 
+import importlib
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Self
@@ -92,7 +93,68 @@ class ErrorCode(StrEnum):
     BACKEND_UNAVAILABLE = "BACKEND_UNAVAILABLE"
     NOT_FOUND = "NOT_FOUND"
     CONFLICT = "CONFLICT"
+    #: The supplied change-feed watermark cannot be resumed safely. The client
+    #: must discard cached claims, clear cursors, and fetch fresh context.
+    CURSOR_RESTART = "CURSOR_RESTART"
+    #: A read snapshot is no longer usable; re-read authoritative state.
+    STALE_SNAPSHOT = "STALE_SNAPSHOT"
     INTERNAL = "INTERNAL"
+
+
+class ScopeDimension(StrEnum):
+    """The seven scope dimensions that carry three-state applicability."""
+
+    REPOSITORY = "repository"
+    PROJECT = "project"
+    VERSION = "version"
+    COMMIT = "commit"
+    COMPILER = "compiler"
+    BACKEND = "backend"
+    HOST = "host"
+
+
+SCOPE_DIMENSIONS: tuple[str, ...] = tuple(dimension.value for dimension in ScopeDimension)
+
+
+class ScopeMode(StrEnum):
+    """How ``revision_policy.applicability`` was declared.
+
+    ``exact`` is the default and legacy-compatible mapping: a concrete scope
+    value is exact and an absent dimension is unknown. ``broad`` (also accepted
+    under the legacy alias ``explicit``) means the write declared at least one
+    dimension in ``applies_all``.
+    """
+
+    EXACT = "exact"
+    BROAD = "broad"
+    EXPLICIT = "explicit"
+
+
+class FeedbackCategory(StrEnum):
+    ESSENTIAL = "essential"
+    HELPFUL = "helpful"
+    IRRELEVANT = "irrelevant"
+    MISLEADING = "misleading"
+    OUTDATED = "outdated"
+    CONTRADICTED = "contradicted"
+
+
+class ChangeAction(StrEnum):
+    """Deterministic durable change-feed actions.
+
+    ``created`` is appended for every new revision, ``updated`` for a linked
+    corroboration, and lifecycle transitions carry their own action. ``removed``
+    is an IDs-only removal for archived, superseded, hard-expired, or forgotten
+    content.
+    """
+
+    CREATED = "created"
+    UPDATED = "updated"
+    PUBLISHED = "published"
+    DISPUTED = "disputed"
+    SUPERSEDED = "superseded"
+    ARCHIVED = "archived"
+    REMOVED = "removed"
 
 
 class _StrictModel(BaseModel):
@@ -216,6 +278,7 @@ class EntryPayload(_RequestModel):
     evidence_class: EvidenceClass = EvidenceClass.UNVERIFIED
     sensitivity: str = "normal"
     lifecycle: Lifecycle | None = None
+    applies_all: tuple[ScopeDimension, ...] = ()
     sources: tuple[SourceRef, ...] = ()
     evidence: tuple[EvidenceRef, ...] = ()
     contributors: tuple[str, ...] = ()
@@ -231,6 +294,15 @@ class EntryPayload(_RequestModel):
                 cleaned.append(normalized)
         return tuple(cleaned)
 
+    @field_validator("applies_all")
+    @classmethod
+    def _dedupe_applies_all(cls, value: tuple[ScopeDimension, ...]) -> tuple[ScopeDimension, ...]:
+        cleaned: list[ScopeDimension] = []
+        for dimension in value:
+            if dimension not in cleaned:
+                cleaned.append(dimension)
+        return tuple(cleaned)
+
     @model_validator(mode="after")
     def _check_validity_window(self) -> Self:
         if (
@@ -239,6 +311,11 @@ class EntryPayload(_RequestModel):
             and self.valid_from > self.valid_until
         ):
             raise ValueError("valid_from must not be after valid_until")
+        for dimension in self.applies_all:
+            if getattr(self.scope, dimension.value) is not None:
+                raise ValueError(
+                    f"scope dimension {dimension.value!r} cannot be both exact and in applies_all"
+                )
         return self
 
 
@@ -511,6 +588,12 @@ class ProtocolInfo(_ResponseModel):
     tool_names: tuple[str, ...] = ()
     resource_uri: str | None = None
     features: tuple[str, ...] = ()
+    capabilities: tuple[str, ...] = ()
+    limits: dict[str, int] = Field(default_factory=dict)
+    skill_digest: str | None = None
+    mentor_uri: str | None = None
+    mentor_digest: str | None = None
+    startup_instructions: str | None = None
 
 
 class SessionInfo(_ResponseModel):
@@ -548,6 +631,177 @@ class AdminEntryView(_ResponseModel):
     sources: tuple[SourceRef, ...] = ()
     evidence: tuple[EvidenceRef, ...] = ()
     reviews: tuple[ReviewView, ...] = ()
+
+
+class CheckpointItem(_RequestModel):
+    """One item in an atomic checkpoint batch (wraps an ``EntryPayload``)."""
+
+    entry: EntryPayload
+    importance: int = Field(default=3, ge=1, le=5)
+    scope_mode: ScopeMode | None = None
+    review_after: UtcDatetime | None = None
+    applies_all: tuple[ScopeDimension, ...] = ()
+    topics: tuple[str, ...] = ()
+    entry_id: str | None = Field(default=None, min_length=1)
+    expected_revision: str | None = Field(default=None, min_length=1)
+    links: tuple[ProvenanceRef, ...] = ()
+
+    @field_validator("applies_all")
+    @classmethod
+    def _dedupe_applies_all(cls, value: tuple[ScopeDimension, ...]) -> tuple[ScopeDimension, ...]:
+        cleaned: list[ScopeDimension] = []
+        for dimension in value:
+            if dimension not in cleaned:
+                cleaned.append(dimension)
+        return tuple(cleaned)
+
+    @field_validator("topics")
+    @classmethod
+    def _normalize_topics(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for topic in value:
+            normalized = topic.strip()
+            if not normalized:
+                raise ValueError("topic slugs must not be empty")
+            if len(normalized.encode("utf-8")) > 128:
+                raise ValueError("topic slug exceeds 128 bytes")
+            if normalized not in cleaned:
+                cleaned.append(normalized)
+        if len(cleaned) > 16:
+            raise ValueError("at most 16 topics are allowed per item")
+        return tuple(cleaned)
+
+    @model_validator(mode="after")
+    def _check_item(self) -> Self:
+        if (self.entry_id is None) != (self.expected_revision is None):
+            raise ValueError("entry_id and expected_revision must be supplied together")
+        combined = set(self.entry.applies_all) | set(self.applies_all)
+        for dimension in combined:
+            if getattr(self.entry.scope, dimension.value) is not None:
+                raise ValueError(
+                    f"scope dimension {dimension.value!r} cannot be both exact and in applies_all"
+                )
+        if self.scope_mode == ScopeMode.EXACT and combined:
+            raise ValueError("scope_mode 'exact' contradicts applies_all")
+        if self.scope_mode in {ScopeMode.BROAD, ScopeMode.EXPLICIT} and not combined:
+            raise ValueError("scope_mode 'broad' requires at least one applies_all dimension")
+        return self
+
+
+class CaptureCheckpointRequest(_RequestModel):
+    namespace: str = Field(min_length=1)
+    event: str = Field(min_length=1, max_length=128)
+    items: tuple[CheckpointItem, ...] = Field(min_length=1, max_length=3)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+    @field_validator("namespace", "event", "idempotency_key")
+    @classmethod
+    def _strip_nonempty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("field must not be blank")
+        return cleaned
+
+
+class CheckpointResultItem(_ResponseModel):
+    action: str
+    entry_id: str
+    revision_id: str
+    lifecycle: Lifecycle
+    evidence_class: EvidenceClass
+
+
+class CaptureCheckpointResult(_ResponseModel):
+    items: tuple[CheckpointResultItem, ...] = ()
+    idempotent: bool = False
+
+
+class ChangeEvent(_ResponseModel):
+    action: str
+    entry_id: str | None = None
+    revision_id: str | None = None
+    lifecycle: Lifecycle | None = None
+    evidence_class: EvidenceClass | None = None
+    claim: str | None = None
+    scope: Scope = Field(default_factory=Scope)
+    conditions: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+class ChangesSinceRequest(_RequestModel):
+    watermark: str = Field(min_length=1, max_length=512)
+    max_bytes: int | None = Field(default=None, ge=1)
+
+
+class ChangesSinceResponse(_ResponseModel):
+    events: tuple[ChangeEvent, ...] = ()
+    watermark: str
+    more: bool = False
+
+
+class SaveTaskNoteRequest(_RequestModel):
+    """A private task note bound to the authenticated task family.
+
+    Root and task identities are server-derived; the strict request model
+    rejects any caller-supplied ``root_id`` or ``task_id`` field.
+    """
+
+    namespace: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    expires_in_seconds: int | None = Field(default=None, ge=1, le=14 * 86400)
+
+    @field_validator("namespace")
+    @classmethod
+    def _strip_namespace(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("namespace must not be blank")
+        return cleaned
+
+
+class TaskNoteView(_ResponseModel):
+    note_id: str
+    namespace: str
+    text: str
+    created_at: UtcDatetime
+    expires_at: UtcDatetime
+
+
+class TaskNotesResponse(_ResponseModel):
+    notes: tuple[TaskNoteView, ...] = ()
+
+
+class RecordFeedbackRequest(_RequestModel):
+    revision_id: str = Field(min_length=1)
+    feedback: FeedbackCategory
+    reason: str | None = Field(default=None, max_length=64)
+    estimated_time_saved_minutes: int | None = Field(default=None, ge=0, le=1_000_000)
+    idempotency_key: str | None = Field(default=None, max_length=256)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason_code(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 64:
+            raise ValueError("reason code exceeds 64 characters")
+        if not all(char.isalnum() or char in "_.:-" for char in cleaned):
+            raise ValueError("reason code must be a bounded alphanumeric code")
+        return cleaned
+
+
+class FeedbackView(_ResponseModel):
+    feedback_id: str
+    revision_id: str
+    feedback: FeedbackCategory
+    reason: str | None = None
+    estimated_time_saved_minutes: int | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime | None = None
+    idempotent: bool = False
 
 
 class ServiceError(Exception):
@@ -590,9 +844,60 @@ class ServiceError(Exception):
         return {"ok": False, "error": error}
 
 
+#: Canonical names that live with their owning phase module. Importing them
+#: from ``knowlage_mcp.models`` resolves lazily to the same classes so existing
+#: module-local imports and ``from knowlage_mcp.models import ...`` stay
+#: identical without creating import cycles at package load time.
+_LAZY_MODEL_EXPORTS: dict[str, tuple[str, str]] = {
+    "Applicability": (".policy", "Applicability"),
+    "ApplicabilityMatch": (".policy", "ApplicabilityMatch"),
+    "ScopeMatch": (".policy", "ScopeMatch"),
+    "RetrievalMode": (".retrieval", "RetrievalMode"),
+    "CompactResult": (".retrieval", "CompactResult"),
+    "CompactContextBundle": (".retrieval", "CompactContextBundle"),
+    "SearchCompactRequest": (".retrieval", "SearchCompactRequest"),
+    "CompactSearchResponse": (".retrieval", "CompactSearchResponse"),
+    "RelatedHint": (".retrieval", "RelatedHint"),
+    "FindRelatedRequest": (".retrieval", "FindRelatedRequest"),
+    "FindRelatedResponse": (".retrieval", "FindRelatedResponse"),
+    "SummaryStatus": (".topics", "SummaryStatus"),
+    "ConsolidationOperation": (".topics", "ConsolidationOperation"),
+    "GetTopicRequest": (".topics", "GetTopicRequest"),
+    "SummaryLineView": (".topics", "SummaryLineView"),
+    "TopicView": (".topics", "TopicView"),
+    "ReviewConsolidateRequest": (".topics", "ReviewConsolidateRequest"),
+    "ConsolidationResult": (".topics", "ConsolidationResult"),
+    "FeedbackResult": (".feedback", "FeedbackResult"),
+    "UtilityBreakdown": (".feedback", "UtilityBreakdown"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_MODEL_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = target
+    value = getattr(importlib.import_module(module_name, __package__), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_MODEL_EXPORTS})
+
+
 __all__ = [
+    "SCOPE_DIMENSIONS",
     "TOKEN_ESTIMATE_METHOD",
     "AdminEntryView",
+    "CaptureCheckpointRequest",
+    "CaptureCheckpointResult",
+    "ChangeAction",
+    "ChangeEvent",
+    "ChangesSinceRequest",
+    "ChangesSinceResponse",
+    "CheckpointItem",
+    "CheckpointResultItem",
     "ContextBundle",
     "Delegation",
     "EntryDetail",
@@ -600,6 +905,8 @@ __all__ = [
     "ErrorCode",
     "EvidenceClass",
     "EvidenceRef",
+    "FeedbackCategory",
+    "FeedbackView",
     "Grant",
     "Kind",
     "Lifecycle",
@@ -609,6 +916,7 @@ __all__ = [
     "ProposeRevisionRequest",
     "ProtocolInfo",
     "ProvenanceRef",
+    "RecordFeedbackRequest",
     "RecordOutcomeRequest",
     "RecordRequest",
     "Registration",
@@ -617,7 +925,10 @@ __all__ = [
     "ReviewResult",
     "ReviewView",
     "RevisionSummary",
+    "SaveTaskNoteRequest",
     "Scope",
+    "ScopeDimension",
+    "ScopeMode",
     "SearchFilters",
     "SearchRequest",
     "SearchResponse",
@@ -627,7 +938,10 @@ __all__ = [
     "SourceRef",
     "SubmitReviewRequest",
     "SubmitReviewResult",
+    "TaskNoteView",
+    "TaskNotesResponse",
     "TaskOutcome",
     "UtcDatetime",
     "WriteResult",
 ]
+__all__.extend(sorted(_LAZY_MODEL_EXPORTS))

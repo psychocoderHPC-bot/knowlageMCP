@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import importlib.resources
+import inspect
 import ipaddress
 import json
 import logging
@@ -28,9 +30,22 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from . import PROTOCOL_VERSION, SKILL_RESOURCE_NAME, SKILL_RESOURCE_URI, TOOL_NAMES, __version__
+from pydantic import Field
+
+from . import (
+    CAPABILITIES,
+    MENTOR_RESOURCE_NAME,
+    MENTOR_RESOURCE_URI,
+    PROTOCOL_FEATURES,
+    PROTOCOL_VERSION,
+    SKILL_RESOURCE_NAME,
+    SKILL_RESOURCE_URI,
+    STARTUP_INSTRUCTIONS,
+    TOOL_NAMES,
+    __version__,
+)
 from .backup import BackupManager, prune_backups
 from .config import (
     Config,
@@ -41,14 +56,16 @@ from .config import (
     show_config,
     validate_config,
 )
-from .db import Database, iso
-from .evidence import EvidenceStore
+from .db import Database, get_metadata, iso, set_metadata
+from .evidence import EvidenceRecord, EvidenceStore
 from .identity import IdentityManager
 from .integrations.base import MemoryProposal
 from .integrations.registry import IntegrationRegistry
 from .knowledge import KnowledgeManager, build_entry_detail, content_hash, stable_id
 from .migrations import MAX_VERSION
 from .models import (
+    CaptureCheckpointRequest,
+    CaptureCheckpointResult,
     ContextBundle,
     Delegation,
     EntryDetail,
@@ -58,9 +75,11 @@ from .models import (
     Kind,
     Lifecycle,
     MentorRequest,
+    NamespaceRole,
     ProposeRevisionRequest,
     ProtocolInfo,
     ProvenanceRef,
+    RecordFeedbackRequest,
     RecordOutcomeRequest,
     RecordRequest,
     Registration,
@@ -74,12 +93,23 @@ from .models import (
     SessionInfo,
     SubmitReviewRequest,
     SubmitReviewResult,
+    TaskNotesResponse,
+    TaskNoteView,
     TaskOutcome,
     WriteResult,
 )
-from .policy import audit, namespace_kind, now_from, require_namespace
+from .policy import (
+    audit,
+    effective_grants,
+    namespace_kind,
+    now_from,
+    readable_namespaces,
+    require_namespace,
+    role_rank,
+)
 from .retrieval import RetrievalManager
 from .review import ReviewManager
+from .stats import TelemetryBuffer
 
 #: Bounds for operator-initiated JSONL imports.
 MAX_IMPORT_BYTES = 32 * 1024 * 1024
@@ -97,6 +127,48 @@ logger = logging.getLogger(__name__)
 
 class _DryRunRollback(Exception):
     """Internal sentinel that rolls back a dry-run import transaction."""
+
+
+class _ProtocolInfoV2(ProtocolInfo):
+    """Additive protocol discovery fields for the spec-v2 memory surface."""
+
+    capabilities: tuple[str, ...] = ()
+    limits: dict[str, int] = Field(default_factory=dict)
+    skill_digest: str | None = None
+    mentor_uri: str | None = None
+    mentor_digest: str | None = None
+    startup_instructions: str | None = None
+
+
+def _construct_component(factory: Callable[..., Any], available: Mapping[str, Any]) -> Any:
+    """Instantiate a Phase C/E/F component from the documented dependencies.
+
+    Concurrent branches own their constructors. Only parameters the constructor
+    names are supplied, so extra service dependencies never break wiring.
+    """
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return factory
+    kwargs: dict[str, Any] = {}
+    accepts_kwargs = False
+    for name, parameter in signature.parameters.items():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            accepts_kwargs = True
+            continue
+        if (
+            parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            and name in available
+        ):
+            kwargs[name] = available[name]
+    if accepts_kwargs:
+        for name, value in available.items():
+            kwargs.setdefault(name, value)
+    return factory(**kwargs)
 
 
 class EventBus:
@@ -175,6 +247,16 @@ class KnowledgeService:
         self._config_lock = threading.RLock()
         self._event_bus: EventBus | None = None
         self._bus_lock = threading.Lock()
+        self._task_cache: dict[str, str] = {}
+        self._task_cache_lock = threading.Lock()
+        self._get_context_signature_cache: tuple[Any, bool] | None = None
+        self._configure_database()
+        telemetry_config = getattr(config, "telemetry", None)
+        self._telemetry = TelemetryBuffer(
+            flush_interval_s=float(getattr(telemetry_config, "flush_interval_s", 2.0)),
+            max_pending_events=int(getattr(telemetry_config, "max_pending_events", 4096)),
+            max_pending_buckets=int(getattr(telemetry_config, "max_pending_buckets", 1024)),
+        )
         self.integrations = integrations if integrations is not None else IntegrationRegistry(config)
         self.identity = IdentityManager(
             config, db, clock=clock, monotonic=monotonic, event_sink=self._publish
@@ -183,6 +265,81 @@ class KnowledgeService:
         self.retrieval = RetrievalManager(config, db, clock=clock, integrations=self.integrations)
         self.review = ReviewManager(config, db, clock=clock, event_sink=self._publish)
         self.backup = BackupManager(config, db, evidence, clock=clock)
+        self.topics: Any = None
+        self.feedback: Any = None
+        self.feed: Any = None
+        self.stats: Any = None
+        self.jobs: Any = None
+        self.transfer: Any = None
+        self.workers: Any = None
+        self._wire_optional_components(clock=clock, monotonic=monotonic)
+
+    def _configure_database(self) -> None:
+        """Apply SQLite concurrency/cache settings from the configuration."""
+        storage = self.config.storage
+        busy_timeout: int | None
+        if bool(getattr(self.db, "busy_timeout_explicit", False)):
+            busy_timeout = None
+        else:
+            busy_timeout = int(
+                getattr(storage, "sqlite_busy_timeout_ms", getattr(self.db, "busy_timeout_ms", 5000))
+            )
+        configure = getattr(self.db, "configure_sqlite", None)
+        if not callable(configure):
+            return
+        configure(
+            busy_timeout_ms=busy_timeout,
+            wal_autocheckpoint_pages=int(getattr(storage, "sqlite_wal_autocheckpoint_pages", 10000)),
+            cache_size_kib=int(getattr(storage, "sqlite_cache_size_kib", 16384)),
+            mmap_size_bytes=int(getattr(storage, "sqlite_mmap_size_bytes", 268435456)),
+            journal_size_limit_bytes=int(getattr(storage, "sqlite_journal_size_limit_bytes", 67108864)),
+            busy_poll_max_ms=int(getattr(storage, "sqlite_busy_poll_max_ms", 10)),
+        )
+
+    def _wire_optional_components(
+        self, *, clock: Callable[[], float], monotonic: Callable[[], float]
+    ) -> None:
+        """Attach Phase C/E/F components when those modules are present."""
+        available: dict[str, Any] = {
+            "config": self.config,
+            "db": self.db,
+            "knowledge": self.knowledge,
+            "evidence": self.evidence,
+            "retrieval": self.retrieval,
+            "review": self.review,
+            "clock": clock,
+            "monotonic": monotonic,
+            "event_sink": self._publish,
+            "service": self,
+        }
+        components = (
+            ("topics", "TopicManager", "topics"),
+            ("feedback", "FeedbackManager", "feedback"),
+            ("change_feed", "ChangeFeedManager", "feed"),
+            ("jobs", "JobQueue", "jobs"),
+            ("stats", "MemoryStatsEngine", "stats"),
+        )
+        for module_name, class_name, attribute in components:
+            try:
+                module = importlib.import_module(f".{module_name}", __package__)
+                factory = getattr(module, class_name, None)
+                if callable(factory):
+                    setattr(self, attribute, _construct_component(factory, available))
+                elif attribute == "stats":
+                    setattr(self, attribute, module)
+            except Exception:  # module absent or constructor not ready yet
+                logger.debug("optional component %s unavailable", module_name, exc_info=True)
+        try:
+            self.transfer = importlib.import_module(".transfer", __package__)
+        except Exception:
+            self.transfer = None
+        hook = getattr(self.topics, "invalidate_event", None)
+        register_hook = getattr(self.knowledge, "register_write_hook", None)
+        if callable(hook) and callable(register_hook):
+            try:
+                register_hook(hook)
+            except Exception:
+                logger.debug("topic invalidation hook could not be registered", exc_info=True)
 
     # -- event bus -------------------------------------------------------
     def _bus(self) -> EventBus:
@@ -210,6 +367,14 @@ class KnowledgeService:
         return now_from(self._clock)
 
     def close(self) -> None:
+        timeout = max(1000, int(getattr(self.db, "busy_timeout_ms", 5000)))
+        with contextlib.suppress(Exception):
+            self._telemetry.flush(
+                self.db,
+                busy_timeout_ms=timeout,
+                force=True,
+                now=self._monotonic(),
+            )
         with contextlib.suppress(Exception):
             self.integrations.close()
         self.db.close()
@@ -271,6 +436,8 @@ class KnowledgeService:
         provider: str | None = None,
         task: str | None = None,
         source: str = "unknown",
+        verified_principal: str | None = None,
+        auth_provider_available: bool | None = None,
     ) -> Registration:
         return self.identity.register(
             mode=mode,
@@ -280,7 +447,134 @@ class KnowledgeService:
             provider=provider,
             task=task,
             source=source,
+            verified_principal=verified_principal,
+            auth_provider_available=auth_provider_available,
         )
+
+    # -- evidence --------------------------------------------------------
+    def store_evidence(
+        self,
+        session: SessionInfo,
+        data: bytes,
+        media_type: str,
+        *,
+        name: str | None = None,
+    ) -> EvidenceRecord:
+        """Store one evidence object and bind the staged upload to its uploader.
+
+        Uploads are content-addressed, but a staged (unbound) object must not be
+        downloadable by every authenticated caller that knows ``ev_<sha256>``.
+        The uploader agent, root family, and current readable namespaces are
+        recorded transactionally; binding the object to a revision replaces the
+        staged namespace check with the revision namespace check on download.
+        """
+        record = self.evidence.put(data, media_type, name=name)
+        at = self._now()
+        with self.db.transaction() as conn:
+            # A concurrent post-commit unlink may remove a content-addressed
+            # file between the initial ``put`` and this writer transaction.
+            # Recreate missing bytes while holding the writer lock so the row
+            # inserted below cannot point at an absent file.
+            if not self.evidence.exists(record.evidence_id):
+                record = self.evidence.put(data, media_type, name=name)
+            row = conn.execute(
+                "SELECT revision_id FROM evidence_objects WHERE evidence_id = ?",
+                (record.evidence_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO evidence_objects
+                        (evidence_id, sha256, size_bytes, media_type, storage_path, name, redacted,
+                         created_at, revision_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        record.evidence_id,
+                        record.sha256,
+                        record.size_bytes,
+                        record.media_type,
+                        record.storage_path,
+                        record.name,
+                        int(record.redacted),
+                        iso(at),
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE evidence_objects SET media_type = COALESCE(media_type, ?), "
+                    "name = COALESCE(name, ?) WHERE evidence_id = ?",
+                    (record.media_type, record.name, record.evidence_id),
+                )
+            key = f"evidence_upload:{record.evidence_id}"
+            raw = get_metadata(conn, key)
+            bindings: dict[str, Any] = {}
+            if raw:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        bindings = parsed
+            bindings[session.agent_id] = {
+                "root_agent_id": session.root_agent_id,
+                "namespaces": sorted(readable_namespaces(conn, session.agent_id, at)),
+                "uploaded_at": iso(at),
+            }
+            set_metadata(conn, key, json.dumps(bindings, sort_keys=True, separators=(",", ":")))
+        return record
+
+    def authorize_evidence_download(self, session: SessionInfo, evidence_id: str) -> str:
+        """Return the evidence media type after enforcing namespace/uploader ACL.
+
+        Bound evidence follows the revision namespace. Staged evidence requires
+        a recorded uploader binding for this agent family and at least one still
+        readable namespace; unknown or unbound objects are hidden as NOT_FOUND.
+        All grant-expiry checks use the service clock.
+        """
+        conn = self.db.connect()
+        row = conn.execute(
+            "SELECT media_type, revision_id FROM evidence_objects WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "evidence object not found")
+        at = self._now()
+        revision_id = row["revision_id"]
+        if revision_id is not None:
+            namespace_row = conn.execute(
+                "SELECT e.namespace FROM entry_revisions r JOIN entries e ON e.entry_id = r.entry_id "
+                "WHERE r.revision_id = ?",
+                (str(revision_id),),
+            ).fetchone()
+            if namespace_row is None:
+                raise ServiceError(ErrorCode.NOT_FOUND, "evidence object not found")
+            readable = readable_namespaces(conn, session.agent_id, at)
+            if str(namespace_row["namespace"]) not in readable:
+                raise ServiceError(ErrorCode.NOT_FOUND, "evidence object not found")
+        else:
+            raw = get_metadata(conn, f"evidence_upload:{evidence_id}")
+            bindings: dict[str, Any] = {}
+            if raw:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        bindings = parsed
+            current_readable = set(readable_namespaces(conn, session.agent_id, at))
+            allowed = False
+            for agent_id, binding in bindings.items():
+                if not isinstance(binding, dict):
+                    continue
+                if agent_id != session.agent_id and binding.get("root_agent_id") != session.root_agent_id:
+                    continue
+                stored = binding.get("namespaces")
+                if not isinstance(stored, list):
+                    continue
+                if current_readable.intersection(str(item) for item in stored):
+                    allowed = True
+                    break
+            if not allowed:
+                raise ServiceError(ErrorCode.NOT_FOUND, "evidence object not found")
+        media = row["media_type"]
+        return str(media) if media else "application/octet-stream"
 
     def delegate_child(self, session: SessionInfo, ttl_s: int | None = None) -> Delegation:
         return self.identity.delegate_child(session, ttl_s)
@@ -294,7 +588,11 @@ class KnowledgeService:
         return self.identity.enrollment_status(session, request_id)
 
     def authenticate(self, token: str | None) -> SessionInfo:
-        return self.identity.authenticate(token)
+        try:
+            return self.identity.authenticate(token)
+        except ServiceError as exc:
+            self._record_rejection(exc)
+            raise
 
     def resolve_actor(
         self,
@@ -303,42 +601,88 @@ class KnowledgeService:
         *,
         connection_actors: Iterable[str] | None = None,
     ) -> SessionInfo:
-        return self.identity.resolve_actor(token, actor_handle, connection_actors=connection_actors)
+        try:
+            return self.identity.resolve_actor(token, actor_handle, connection_actors=connection_actors)
+        except ServiceError as exc:
+            self._record_rejection(exc)
+            raise
 
     def enforce_request_rate(self, session: SessionInfo) -> None:
         """Consume one per-session and one process-wide request token."""
-        self.identity.enforce_request_rate(session)
+        try:
+            self.identity.enforce_request_rate(session)
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
 
     def session_close(self, session: SessionInfo) -> dict[str, Any]:
         return self.identity.session_close(session)
 
+    def _protocol_limits(self) -> dict[str, int]:
+        limits = self.config.limits
+        retrieval = self.config.retrieval
+        return {
+            "startup_bytes": int(getattr(retrieval, "startup_bytes", 2000)),
+            "compact_search_bytes": int(getattr(retrieval, "compact_search_bytes", 2400)),
+            "max_bytes": int(limits.search_max_bytes),
+            "max_results": int(limits.search_max_results),
+            "compact_results": int(getattr(retrieval, "compact_max_results", 5)),
+            "checkpoint_items": int(getattr(limits, "checkpoint_max_items", 3)),
+            "task_note_bytes": int(getattr(limits, "task_note_max_bytes", 1000)),
+            "task_note_ttl_s": int(getattr(limits, "task_note_ttl_s", 14 * 86400)),
+            "find_related_max_results": 5,
+            "change_retention_s": int(getattr(limits, "change_event_retention_s", 30 * 86400)),
+            "detail_page_bytes": int(limits.detail_page_bytes),
+            "claim_body_bytes": int(limits.claim_body_bytes),
+            "evidence_object_bytes": int(limits.evidence_object_bytes),
+        }
+
+    @staticmethod
+    def _sha256_text(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
     def get_protocol_info(self) -> ProtocolInfo:
-        return ProtocolInfo(
+        skill_digest: str | None
+        try:
+            skill_digest = self._sha256_text(self.get_skill_text())
+        except ServiceError:
+            skill_digest = None
+        mentor_digest: str | None
+        try:
+            mentor_digest = self._sha256_text(self.get_mentor_text())
+        except ServiceError:
+            mentor_digest = None
+        return _ProtocolInfoV2(
             version=__version__,
             protocol_version=PROTOCOL_VERSION,
             schema_version=MAX_VERSION,
             tool_names=TOOL_NAMES,
             resource_uri=SKILL_RESOURCE_URI,
-            features=(
-                "fts5",
-                "exact_phrase",
-                "delegation",
-                "mentor_enrollment",
-                "lease_reviews",
-                "deletion_ledger",
-                "sqlite_online_backup",
-                "jsonl_transfer",
-            ),
+            features=PROTOCOL_FEATURES,
+            capabilities=CAPABILITIES,
+            limits=self._protocol_limits(),
+            skill_digest=skill_digest,
+            mentor_uri=MENTOR_RESOURCE_URI,
+            mentor_digest=mentor_digest,
+            startup_instructions=STARTUP_INSTRUCTIONS,
         )
 
     # -- knowledge -------------------------------------------------------
     def record(self, session: SessionInfo, request: RecordRequest) -> WriteResult:
-        result = self.knowledge.record(session, request)
+        try:
+            result = self.knowledge.record(session, request)
+        except ServiceError as exc:
+            self._record_rejection(exc, namespace=request.namespace, session=session)
+            raise
         self.retrieval.index_entry_revision(result.entry.entry_id, result.entry.revision_id)
         return result
 
     def propose_revision(self, session: SessionInfo, request: ProposeRevisionRequest) -> WriteResult:
-        result = self.knowledge.propose_revision(session, request)
+        try:
+            result = self.knowledge.propose_revision(session, request)
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
         self.retrieval.index_entry_revision(result.entry.entry_id, result.entry.revision_id)
         return result
 
@@ -368,16 +712,97 @@ class KnowledgeService:
                 max_bytes=budget,
                 cursor=cursor,
             )
-        return self.retrieval.search(session, resolved)
+        started = self._monotonic()
+        try:
+            response = self.retrieval.search(session, resolved)
+        except ServiceError as exc:
+            self._record_rejection(
+                exc, namespace=getattr(resolved.filters, "namespace", None), session=session
+            )
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=len(getattr(response, "results", ()) or ()),
+            bytes_len=int(getattr(response, "approx_bytes", 0) or 0),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+            semantic_used=bool(getattr(response, "semantic_used", False)),
+            backend=str(getattr(response, "retrieval_backend", "fts5")),
+        )
+        return response
 
     def get_context(
         self,
         session: SessionInfo,
         task: str,
         scope: Scope | Mapping[str, Any] | None = None,
-    ) -> ContextBundle:
+        *,
+        mode: str | None = None,
+        format: str = "compact",
+        max_bytes: int | None = None,
+        topic_ids: Sequence[str] = (),
+    ) -> ContextBundle | Any:
         resolved = scope if isinstance(scope, Scope) else Scope.model_validate(scope or {})
-        return self.retrieval.get_context(session, task, resolved)
+        started = self._monotonic()
+        if mode is None:
+            try:
+                legacy = self.retrieval.get_context(session, task, resolved)
+            except ServiceError as exc:
+                self._record_rejection(exc, session=session)
+                raise
+            self._emit_retrieval(
+                session,
+                "read",
+                returned_count=len(getattr(legacy, "results", ()) or ()),
+                bytes_len=int(getattr(legacy, "approx_bytes", 0) or 0),
+                latency_ms=(self._monotonic() - started) * 1000.0,
+                semantic_used=bool(getattr(legacy, "semantic_used", False)),
+                backend=str(getattr(legacy, "retrieval_backend", "fts5")),
+            )
+            return legacy
+        if format != "compact":
+            raise ServiceError(ErrorCode.INVALID_ARGUMENT, "format must be 'compact'")
+        if mode not in {"immediate", "verified"}:
+            raise ServiceError(ErrorCode.INVALID_ARGUMENT, "mode must be 'immediate' or 'verified'")
+        method: Any = self.retrieval.get_context
+        target = getattr(method, "__func__", method)
+        cached = self._get_context_signature_cache
+        if cached is None or cached[0] is not target:
+            try:
+                supports_mode = "mode" in inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                supports_mode = False
+            self._get_context_signature_cache = (target, supports_mode)
+        else:
+            supports_mode = cached[1]
+        if not supports_mode:
+            raise ServiceError(
+                ErrorCode.BACKEND_UNAVAILABLE,
+                "memory_v2 context mode is unavailable in this build",
+            )
+        try:
+            result = method(
+                session,
+                task,
+                resolved,
+                mode=mode,
+                format=format,
+                max_bytes=max_bytes,
+                topic_ids=tuple(topic_ids),
+            )
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=len(getattr(result, "results", ()) or ()),
+            bytes_len=int(getattr(result, "approx_bytes", 0) or 0),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+            semantic_used=bool(getattr(result, "semantic_used", False)),
+            backend=str(getattr(result, "retrieval_backend", "fts5")),
+        )
+        return result
 
     def get_entry(
         self,
@@ -387,7 +812,523 @@ class KnowledgeService:
         page: int | None = None,
         cursor: str | None = None,
     ) -> EntryDetail:
-        return self.retrieval.get_entry(session, entry_id, revision_id, page, cursor)
+        started = self._monotonic()
+        try:
+            detail = self.retrieval.get_entry(session, entry_id, revision_id, page, cursor)
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=1,
+            bytes_len=int(getattr(detail, "approx_bytes", 0) or 0),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+        )
+        return detail
+
+    # -- spec-v2 memory surface -----------------------------------------
+    def _resolve_callable(
+        self,
+        method_name: str,
+        attributes: tuple[str, ...],
+        modules: tuple[str, ...],
+    ) -> Callable[..., Any] | None:
+        for attribute in attributes:
+            candidate = getattr(getattr(self, attribute, None), method_name, None)
+            if callable(candidate):
+                return cast(Callable[..., Any], candidate)
+        for module_name in modules:
+            try:
+                module = importlib.import_module(f".{module_name}", __package__)
+            except Exception:
+                continue
+            candidate = getattr(module, method_name, None)
+            if callable(candidate):
+                return cast(Callable[..., Any], candidate)
+        return None
+
+    def _session_namespace(self, session: SessionInfo | None) -> str:
+        if session is not None:
+            grants = getattr(session, "grants", ()) or ()
+            names = sorted({str(grant.namespace) for grant in grants})
+            if "shared" in names:
+                return "shared"
+            if names:
+                return names[0]
+        return str(getattr(self.config.identity, "initial_namespace", "shared") or "shared")
+
+    def _session_task_label(self, session: SessionInfo | None) -> str | None:
+        if session is None:
+            return None
+        root_id = str(getattr(session, "root_agent_id", "") or getattr(session, "agent_id", ""))
+        if not root_id:
+            return None
+        with self._task_cache_lock:
+            cached = self._task_cache.get(root_id)
+        if cached is not None:
+            return cached or None
+        label = ""
+        with contextlib.suppress(Exception):
+            row = (
+                self.db.connect().execute("SELECT task FROM agents WHERE agent_id = ?", (root_id,)).fetchone()
+            )
+            if row is not None and row["task"]:
+                label = str(row["task"])
+        with self._task_cache_lock:
+            if len(self._task_cache) < 4096:
+                self._task_cache[root_id] = label
+        return label or None
+
+    def _flush_telemetry(self, *, force: bool = False, busy_timeout_ms: int = 200) -> bool:
+        try:
+            return self._telemetry.flush(
+                self.db,
+                busy_timeout_ms=busy_timeout_ms,
+                force=force,
+                now=self._monotonic(),
+            )
+        except Exception:
+            logger.debug("telemetry flush failed", exc_info=True)
+            return False
+
+    def _maybe_flush_telemetry(self) -> None:
+        try:
+            now = self._monotonic()
+            if self._telemetry.should_flush(now):
+                self._telemetry.flush(self.db, busy_timeout_ms=200, force=False, now=now)
+        except Exception:
+            logger.debug("telemetry flush failed", exc_info=True)
+
+    def _record_counter_buffered(self, **arguments: Any) -> None:
+        try:
+            self._maybe_flush_telemetry()
+            self._telemetry.add_counter(now=self._monotonic(), **arguments)
+        except Exception:
+            logger.debug("statistics emission failed: record_counter", exc_info=True)
+
+    def _record_retrieval_buffered(
+        self,
+        session: SessionInfo,
+        operation: str,
+        *,
+        returned_count: int = 0,
+        filtered_reason: str | None = None,
+        bytes_len: int = 0,
+        latency_ms: float | None = None,
+        semantic_used: bool = False,
+        backend: str = "fts5",
+    ) -> None:
+        try:
+            self._maybe_flush_telemetry()
+            self._telemetry.add_retrieval(
+                session=session,
+                operation=operation,
+                returned_count=returned_count,
+                filtered_reason=filtered_reason,
+                bytes_len=bytes_len,
+                latency_ms=latency_ms,
+                semantic_used=semantic_used,
+                backend=backend,
+                task_label=self._session_task_label(session),
+                at=self._now(),
+                now=self._monotonic(),
+            )
+        except Exception:
+            logger.debug("statistics emission failed: record_retrieval", exc_info=True)
+
+    def _record_rejection(
+        self,
+        exc: ServiceError,
+        *,
+        namespace: str | None = None,
+        session: SessionInfo | None = None,
+    ) -> None:
+        """Count one rejected or unauthorized request without changing behavior."""
+        try:
+            target_namespace = namespace or self._session_namespace(session)
+            self._record_counter_buffered(
+                day=self._now().date().isoformat(),
+                namespace=target_namespace,
+                operation="error",
+                status=exc.code.value.lower(),
+                latency_ms=None,
+                bytes_len=None,
+                count=1,
+            )
+        except Exception:
+            logger.debug("rejection telemetry failed", exc_info=True)
+
+    def _emit_retrieval(
+        self,
+        session: SessionInfo,
+        operation: str,
+        *,
+        returned_count: int = 0,
+        filtered_reason: str | None = None,
+        bytes_len: int = 0,
+        latency_ms: float | None = None,
+        semantic_used: bool = False,
+        backend: str = "fts5",
+    ) -> None:
+        self._record_retrieval_buffered(
+            session,
+            operation,
+            returned_count=returned_count,
+            filtered_reason=filtered_reason,
+            bytes_len=bytes_len,
+            latency_ms=latency_ms,
+            semantic_used=semantic_used,
+            backend=backend,
+        )
+
+    def _emit_counter(
+        self,
+        operation: str,
+        status: str,
+        *,
+        namespace: str = "",
+        session: SessionInfo | None = None,
+        bytes_len: int | None = None,
+        latency_ms: float | None = None,
+        count: int = 1,
+    ) -> None:
+        del session  # task pseudonyms are attached by retrieval telemetry paths
+        self._record_counter_buffered(
+            day=self._now().date().isoformat(),
+            namespace=namespace or "",
+            operation=operation,
+            status=status,
+            latency_ms=latency_ms,
+            bytes_len=bytes_len,
+            count=count,
+        )
+
+    def search_compact(self, session: SessionInfo, request: Any) -> Any:
+        method = getattr(self.retrieval, "search_compact", None)
+        if not callable(method):
+            raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "compact search is unavailable in this build")
+        started = self._monotonic()
+        try:
+            result = method(session, request)
+        except ServiceError as exc:
+            namespace = getattr(getattr(request, "filters", None), "namespace", None)
+            self._record_rejection(exc, namespace=namespace, session=session)
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=len(getattr(result, "results", ()) or ()),
+            bytes_len=int(getattr(result, "approx_bytes", 0) or 0),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+            semantic_used=bool(getattr(result, "semantic_used", False)),
+            backend=str(getattr(result, "retrieval_backend", "fts5")),
+        )
+        return result
+
+    def changes_since(
+        self,
+        session: SessionInfo,
+        request: Any = None,
+        *,
+        watermark: str | None = None,
+        max_bytes: int | None = None,
+    ) -> Any:
+        resolved_watermark = getattr(request, "watermark", None) if request is not None else None
+        if resolved_watermark is None:
+            resolved_watermark = watermark
+        if not isinstance(resolved_watermark, str) or not resolved_watermark:
+            raise ServiceError(ErrorCode.INVALID_ARGUMENT, "watermark is required")
+        resolved_budget = getattr(request, "max_bytes", None) if request is not None else None
+        if resolved_budget is None:
+            resolved_budget = max_bytes
+        started = self._monotonic()
+        try:
+            result = self.knowledge.changes_since(session, resolved_watermark, max_bytes=resolved_budget)
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=len(getattr(result, "events", ()) or ()),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+        )
+        return result
+
+    def capture_checkpoint(
+        self, session: SessionInfo, request: CaptureCheckpointRequest
+    ) -> CaptureCheckpointResult:
+        try:
+            result = self.knowledge.capture_checkpoint(session, request)
+        except ServiceError as exc:
+            self._record_rejection(exc, namespace=request.namespace, session=session)
+            raise
+        index = getattr(self.retrieval, "index_entry_revision", None)
+        if callable(index):
+            for item in result.items:
+                if item.action == "duplicate":
+                    continue
+                with contextlib.suppress(Exception):
+                    index(item.entry_id, item.revision_id)
+        for item in result.items:
+            self._emit_counter(
+                "write",
+                item.action,
+                namespace=request.namespace,
+                session=session,
+            )
+        return result
+
+    def save_task_note(self, session: SessionInfo, request: Any) -> TaskNoteView:
+        return self.knowledge.save_task_note(session, request)
+
+    def get_task_notes(
+        self,
+        session: SessionInfo,
+        request: Any = None,
+        *,
+        namespace: str | None = None,
+    ) -> TaskNotesResponse:
+        resolved = getattr(request, "namespace", None) if request is not None else None
+        if resolved is None:
+            resolved = namespace
+        return self.knowledge.get_task_notes(session, namespace=resolved)
+
+    def find_related(self, session: SessionInfo, request: Any) -> Any:
+        method = getattr(self.retrieval, "find_related", None)
+        if not callable(method):
+            raise ServiceError(
+                ErrorCode.BACKEND_UNAVAILABLE, "related memory search is unavailable in this build"
+            )
+        started = self._monotonic()
+        try:
+            result = method(session, request)
+        except ServiceError as exc:
+            self._record_rejection(exc, namespace=getattr(request, "namespace", None), session=session)
+            raise
+        self._emit_retrieval(
+            session,
+            "read",
+            returned_count=len(getattr(result, "hints", ()) or ()),
+            latency_ms=(self._monotonic() - started) * 1000.0,
+        )
+        return result
+
+    def _require_registered_task(self, session: SessionInfo) -> None:
+        conn = self.db.connect()
+        root_id = str(getattr(session, "root_agent_id", "") or session.agent_id)
+        row = conn.execute("SELECT task FROM agents WHERE agent_id = ?", (root_id,)).fetchone()
+        if row is None:
+            row = conn.execute("SELECT task FROM agents WHERE agent_id = ?", (session.agent_id,)).fetchone()
+        task_value = "" if row is None or row["task"] is None else str(row["task"]).strip()
+        if not task_value:
+            raise ServiceError(ErrorCode.INVALID_ARGUMENT, "a registered task is required for feedback")
+
+    def record_feedback(self, session: SessionInfo, request: RecordFeedbackRequest) -> dict[str, Any]:
+        self._require_registered_task(session)
+        effective = True
+        try:
+            task_binding_fn = importlib.import_module(".knowledge", __package__)._task_binding
+            with self.db.read_transaction() as conn:
+                root_id, task_binding = task_binding_fn(conn, session)
+                existing = conn.execute(
+                    "SELECT 1 FROM feedback WHERE root_id = ? AND task_binding = ? AND revision_id = ?",
+                    (root_id, task_binding, request.revision_id),
+                ).fetchone()
+                effective = existing is None
+        except Exception:
+            effective = True
+        manager = (
+            self.feedback if callable(getattr(self.feedback, "record_feedback", None)) else self.knowledge
+        )
+        try:
+            view = manager.record_feedback(session, request)
+        except ServiceError as exc:
+            self._record_rejection(exc, session=session)
+            raise
+        data: dict[str, Any] = view.model_dump(mode="json") if hasattr(view, "model_dump") else dict(view)
+        if "category" not in data:
+            feedback_value = data.get("feedback")
+            data["category"] = getattr(feedback_value, "value", feedback_value)
+        if "feedback" not in data and "category" in data:
+            data["feedback"] = data["category"]
+        idempotent = bool(data.get("idempotent", False))
+        if "effective" in data:
+            effective_value = bool(data["effective"]) and not idempotent
+        else:
+            effective_value = bool(effective and not idempotent)
+        data["effective"] = effective_value
+        data["idempotent"] = idempotent
+        namespace = ""
+        with contextlib.suppress(Exception):
+            row = (
+                self.db.connect()
+                .execute(
+                    "SELECT e.namespace FROM entry_revisions r JOIN entries e "
+                    "ON e.entry_id = r.entry_id WHERE r.revision_id = ?",
+                    (request.revision_id,),
+                )
+                .fetchone()
+            )
+            if row is not None:
+                namespace = str(row["namespace"])
+        self._emit_counter(
+            "feedback",
+            request.feedback.value,
+            namespace=namespace,
+            session=session,
+        )
+        return data
+
+    def get_topic(self, session: SessionInfo, request: Any) -> Any:
+        method = self._resolve_callable("get_topic", ("topics",), ("topics",))
+        if method is None:
+            raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "topic summaries are unavailable in this build")
+        return method(session, request)
+
+    def review_consolidate(self, session: SessionInfo, request: Any) -> Any:
+        for method_name in ("review_consolidate", "consolidate"):
+            method = self._resolve_callable(method_name, ("topics", "review"), ("topics", "review"))
+            if method is not None:
+                return method(session, request)
+        raise ServiceError(
+            ErrorCode.BACKEND_UNAVAILABLE,
+            "review consolidation is unavailable in this build",
+        )
+
+    def _call_stats(
+        self,
+        func: Callable[..., Any],
+        *,
+        days: int,
+        namespaces: Sequence[str] | None,
+        now: datetime,
+        min_group: int,
+    ) -> Any:
+        parameters: Mapping[str, Any]
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        kwargs: dict[str, Any] = {}
+        if "db" in parameters:
+            kwargs["db"] = self.db
+        if "database" in parameters:
+            kwargs["database"] = self.db
+        if "config" in parameters:
+            kwargs["config"] = self.config
+        if "clock" in parameters:
+            kwargs["clock"] = self._clock
+        if "days" in parameters:
+            kwargs["days"] = days
+        if "namespaces" in parameters:
+            kwargs["namespaces"] = tuple(namespaces) if namespaces is not None else None
+        if "now" in parameters:
+            kwargs["now"] = now
+        if "min_group" in parameters:
+            kwargs["min_group"] = min_group
+        return func(**kwargs)
+
+    def _compute_memory_stats(
+        self, *, days: int, namespaces: Sequence[str] | None, now: datetime
+    ) -> dict[str, Any]:
+        # Flush pending in-memory counters so operators observe a complete
+        # snapshot. The short timeout keeps a busy writer from stalling stats.
+        flushed = self._flush_telemetry(
+            force=True,
+            busy_timeout_ms=min(max(int(getattr(self.db, "busy_timeout_ms", 5000)), 200), 2000),
+        )
+        if not flushed:
+            telemetry = self._telemetry
+            logger.warning(
+                "telemetry flush before statistics failed; retained %d event(s) "
+                "(flush_failures=%d, dropped_events=%d); recent counters may be missing",
+                int(getattr(telemetry, "pending_events", 0)),
+                int(getattr(telemetry, "flush_failures", 0)),
+                int(getattr(telemetry, "dropped_events", 0)),
+            )
+        func: Callable[..., Any] | None = None
+        if self.stats is not None:
+            candidate = getattr(self.stats, "compute_memory_stats", None) or getattr(
+                self.stats, "compute", None
+            )
+            if callable(candidate):
+                func = candidate
+        if func is None:
+            func = self._resolve_callable("compute_memory_stats", ("stats",), ("stats",))
+        if func is None:
+            raise ServiceError(
+                ErrorCode.BACKEND_UNAVAILABLE,
+                "memory statistics are unavailable in this build",
+            )
+        limits = self.config.limits
+        min_group = int(getattr(limits, "effective_vote_min_group", 5))
+        try:
+            raw = self._call_stats(
+                func,
+                days=days,
+                namespaces=namespaces,
+                now=now,
+                min_group=min_group,
+            )
+        except ServiceError:
+            raise
+        except Exception as exc:
+            raise ServiceError(ErrorCode.BACKEND_UNAVAILABLE, "memory statistics failed") from exc
+        data: dict[str, Any] = raw.model_dump(mode="json") if hasattr(raw, "model_dump") else dict(raw or {})
+        data.setdefault("window_days", days)
+        data.setdefault("generated_at", iso(now))
+        data.setdefault("namespaces", list(namespaces) if namespaces is not None else [])
+        data.setdefault("metrics", {})
+        data.setdefault("suppressed_groups", 0)
+        data.setdefault("warnings", [])
+        return data
+
+    def get_memory_stats(
+        self,
+        session: SessionInfo,
+        *,
+        days: int = 30,
+        namespaces: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        requested = [str(namespace) for namespace in namespaces if str(namespace).strip()]
+        rejection_namespace = requested[0] if len(requested) == 1 else None
+        try:
+            if days < 1 or days > 365:
+                raise ServiceError(ErrorCode.INVALID_ARGUMENT, "days must be between 1 and 365")
+            conn = self.db.connect()
+            now = self._now()
+            grants = effective_grants(conn, session.agent_id, now)
+            operator_rank = role_rank(NamespaceRole.OPERATOR)
+            operator_namespaces = {
+                namespace for namespace, role in grants.items() if role_rank(role) >= operator_rank
+            }
+            if requested:
+                for namespace in requested:
+                    if namespace not in operator_namespaces:
+                        raise ServiceError(
+                            ErrorCode.FORBIDDEN,
+                            "operator access is required for memory statistics",
+                        )
+                resolved = requested
+            else:
+                if not operator_namespaces:
+                    raise ServiceError(
+                        ErrorCode.FORBIDDEN,
+                        "operator access is required for memory statistics",
+                    )
+                resolved = sorted(operator_namespaces)
+            return self._compute_memory_stats(days=days, namespaces=resolved, now=now)
+        except ServiceError as exc:
+            self._record_rejection(exc, namespace=rejection_namespace, session=session)
+            raise
+
+    def memory_stats(self, days: int = 30, namespaces: Sequence[str] | None = None) -> dict[str, Any]:
+        if days < 1 or days > 365:
+            raise ServiceError(ErrorCode.INVALID_ARGUMENT, "days must be between 1 and 365")
+        resolved = [str(namespace) for namespace in namespaces] if namespaces else None
+        return self._compute_memory_stats(days=days, namespaces=resolved, now=self._now())
 
     # -- review ----------------------------------------------------------
     def review_next(
@@ -718,6 +1659,12 @@ class KnowledgeService:
         }
 
     # -- admin: operator memory -----------------------------------------
+    def _index_written_result(self, result: WriteResult) -> None:
+        indexer = getattr(self.retrieval, "index_entry_revision", None)
+        if callable(indexer):
+            with contextlib.suppress(Exception):
+                indexer(result.entry.entry_id, result.entry.revision_id)
+
     def memory_add(
         self,
         kind: str,
@@ -726,12 +1673,16 @@ class KnowledgeService:
         title: str | None = None,
         source_role: str = "operator",
     ) -> WriteResult:
-        return self.knowledge.memory_add(
+        result = self.knowledge.memory_add(
             kind=kind, namespace=namespace, text=text, title=title, source_role=source_role
         )
+        self._index_written_result(result)
+        return result
 
     def memory_correct(self, entry_id: str, expected_revision: str, text: str) -> WriteResult:
-        return self.knowledge.memory_correct(entry_id, expected_revision, text)
+        result = self.knowledge.memory_correct(entry_id, expected_revision, text)
+        self._index_written_result(result)
+        return result
 
     def memory_retract(self, entry_id: str, reason: str) -> dict[str, Any]:
         result = self.knowledge.memory_retract(entry_id, reason)
@@ -755,8 +1706,22 @@ class KnowledgeService:
     def backup_verify(self, path: str | Path) -> dict[str, Any]:
         return self.backup.verify(path)
 
-    def backup_restore(self, path: str | Path, destination: str | Path) -> dict[str, Any]:
-        return self.backup.restore(path, destination)
+    def backup_restore(
+        self,
+        path: str | Path,
+        destination: str | Path,
+        *,
+        ledger: str | Path | None = None,
+        extra_ledger: str | Path | None = None,
+    ) -> dict[str, Any]:
+        ledger_path = extra_ledger if extra_ledger is not None else ledger
+        restore: Any = self.backup.restore
+        if ledger_path is None:
+            return cast(dict[str, Any], restore(path, destination))
+        try:
+            return cast(dict[str, Any], restore(path, destination, extra_ledger=ledger_path))
+        except TypeError:
+            return cast(dict[str, Any], restore(path, destination, ledger=ledger_path))
 
     def backup_prune(
         self,
@@ -1292,6 +2257,49 @@ class KnowledgeService:
             "reviews": reviews,
         }
 
+    def _transfer_module(self) -> Any:
+        module = self.transfer
+        if module is None or not callable(getattr(module, "export_jsonl_v2", None)):
+            module = importlib.import_module(".transfer", __package__)
+        return module
+
+    def export_jsonl_v2(self, namespace: str | None, path: str | Path) -> dict[str, Any]:
+        """Export canonical knowledge as schema-version-2 JSONL."""
+        module = self._transfer_module()
+        return cast(
+            dict[str, Any],
+            module.export_jsonl_v2(self.db, namespace=namespace, path=path, now=self._now()),
+        )
+
+    def import_jsonl_v2(
+        self,
+        path: str | Path,
+        dry_run: bool = False,
+        *,
+        extra_ledger: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Import schema-version-1 or schema-version-2 JSONL with derived rebuilds."""
+        module = self._transfer_module()
+        ledger = extra_ledger
+        if ledger is None:
+            configured = getattr(self.config.storage, "deletion_ledger_path", None)
+            if configured:
+                candidate = Path(configured)
+                if candidate.is_file():
+                    ledger = candidate
+        return cast(
+            dict[str, Any],
+            module.import_jsonl_v2(
+                self.db,
+                path,
+                dry_run=dry_run,
+                now=self._now(),
+                config=self.config,
+                evidence_root=self.evidence.root,
+                extra_ledger=ledger,
+            ),
+        )
+
     def export_jsonl(self, namespace: str | None, path: str | Path) -> dict[str, Any]:
         conn = self.db.connect()
         if namespace is not None:
@@ -1379,10 +2387,23 @@ class KnowledgeService:
             "namespaces": len(namespace_rows),
         }
 
-    def import_jsonl(self, path: str | Path, dry_run: bool = False) -> dict[str, Any]:
+    def import_jsonl(
+        self,
+        path: str | Path,
+        dry_run: bool = False,
+        *,
+        extra_ledger: str | Path | None = None,
+    ) -> dict[str, Any]:
         source = Path(path)
         if not source.is_file():
             raise self._json_error("import path must be an existing file")
+        ledger = extra_ledger
+        if ledger is None:
+            configured = getattr(self.config.storage, "deletion_ledger_path", None)
+            if configured:
+                candidate = Path(configured)
+                if candidate.is_file():
+                    ledger = candidate
         if source.stat().st_size > MAX_IMPORT_BYTES:
             raise ServiceError(
                 ErrorCode.BUDGET_EXCEEDED,
@@ -1461,10 +2482,13 @@ class KnowledgeService:
             return revision
 
         at = self._now()
+        from .transfer import _ledger_sets, sync_revision_identifiers
+
         counts = {
             "created_entries": 0,
             "created_revisions": 0,
             "skipped": 0,
+            "skipped_deleted": 0,
             "conflicts": 0,
             "malformed": malformed_lines,
             "downgraded": 0,
@@ -1474,6 +2498,7 @@ class KnowledgeService:
         }
         try:
             with self.db.transaction() as conn:
+                deleted_entries, deleted_revisions, _deleted_evidence = _ledger_sets(conn, ledger)
                 seen_revision_ids: set[str] = set()
                 for record in records[1:]:
                     record_type = record.get("type")
@@ -1506,6 +2531,12 @@ class KnowledgeService:
                     if not valid_namespace_name(namespace) or not entry_id:
                         counts["malformed"] += 1
                         continue
+                    if entry_id in deleted_entries:
+                        raw_revisions = record.get("revisions") or []
+                        counts["skipped_deleted"] += max(
+                            1, len(raw_revisions) if isinstance(raw_revisions, list) else 1
+                        )
+                        continue
                     entry_row = conn.execute(
                         "SELECT * FROM entries WHERE entry_id = ?", (entry_id,)
                     ).fetchone()
@@ -1523,6 +2554,9 @@ class KnowledgeService:
                             counts["malformed"] += 1
                             continue
                         revision_id = str(validated["revision_id"]).strip()
+                        if revision_id in deleted_revisions:
+                            counts["skipped_deleted"] += 1
+                            continue
                         if (
                             conn.execute(
                                 "SELECT 1 FROM entry_revisions WHERE revision_id = ?",
@@ -1671,6 +2705,14 @@ class KnowledgeService:
                                 json.dumps([str(tag) for tag in tags]),
                             ),
                         )
+                        sync_revision_identifiers(
+                            conn,
+                            entry_id=entry_id,
+                            revision_id=revision_id,
+                            title=str(revision.get("title", "")) or "imported entry",
+                            claim=claim_text,
+                            conditions=revision.get("conditions"),
+                        )
                         KnowledgeManager._enqueue_review(conn, entry_id, revision_id, at)
                         current = conn.execute(
                             "SELECT current_revision_id FROM entries WHERE entry_id = ?",
@@ -1767,6 +2809,11 @@ class KnowledgeService:
             "integrations.proposals": "integrations.proposals",
             "integrations.import.memories": "integrations.import.memories",
             "integrations.import-memories": "integrations.import.memories",
+            "knowledge.stats": "knowledge.stats",
+            "knowledge-stats": "knowledge.stats",
+            "review.requeue": "review.requeue",
+            "topic.rebuild": "topic.rebuild",
+            "topics.rebuild": "topic.rebuild",
         }
         name = aliases.get(normalized, normalized)
 
@@ -1898,7 +2945,48 @@ class KnowledgeService:
             destination = arguments.get("destination")
             if not value or not destination:
                 raise self._json_error("path and destination are required")
-            return self.backup_restore(str(value), str(destination))
+            ledger = arguments.get("ledger") or arguments.get("extra_ledger")
+            return self.backup_restore(
+                str(value),
+                str(destination),
+                ledger=str(ledger) if ledger else None,
+            )
+        if name == "knowledge.stats":
+            days = self._optional_int(arguments.get("days"), "days")
+            raw_namespaces = arguments.get("namespaces")
+            if raw_namespaces is None:
+                single = arguments.get("namespace")
+                namespaces = [str(single)] if single else None
+            elif isinstance(raw_namespaces, str):
+                namespaces = [raw_namespaces]
+            else:
+                namespaces = [str(item) for item in raw_namespaces]
+            return self.memory_stats(30 if days is None else days, namespaces)
+        if name == "review.requeue":
+            job_id = arguments.get("job_id") or arguments.get("id")
+            reason = arguments.get("reason")
+            if not job_id:
+                raise self._json_error("job_id is required")
+            if not reason:
+                raise self._json_error("reason is required")
+            requeue = getattr(self.review, "requeue_job", None)
+            if not callable(requeue):
+                raise ServiceError(
+                    ErrorCode.BACKEND_UNAVAILABLE, "review requeue is unavailable in this build"
+                )
+            return requeue(str(job_id), str(reason))
+        if name == "topic.rebuild":
+            topic_id = arguments.get("topic_id") or arguments.get("id")
+            namespace = arguments.get("namespace")
+            if not topic_id or not namespace:
+                raise self._json_error("topic_id and namespace are required")
+            rebuild = self._resolve_callable("rebuild_topic", ("topics",), ("topics",))
+            if rebuild is None:
+                raise ServiceError(
+                    ErrorCode.BACKEND_UNAVAILABLE, "topic rebuild is unavailable in this build"
+                )
+            worker_owner = str(arguments.get("worker_owner") or "operator")
+            return rebuild(str(topic_id), str(namespace), worker_owner=worker_owner)
         if name == "backup.prune":
             return self.backup_prune(
                 self._optional_int(arguments.get("keep_daily"), "keep_daily"),
@@ -1909,12 +2997,31 @@ class KnowledgeService:
             output = arguments.get("path") or arguments.get("output")
             if not output:
                 raise self._json_error("path is required")
-            return self.export_jsonl(arguments.get("namespace"), str(output))
+            raw_version = arguments.get("schema_version", arguments.get("version"))
+            schema_version = 2 if raw_version is None else self._optional_int(raw_version, "schema_version")
+            if schema_version not in (1, 2):
+                raise self._json_error("schema_version must be 1 or 2")
+            if schema_version == 1:
+                return self.export_jsonl(arguments.get("namespace"), str(output))
+            return self.export_jsonl_v2(arguments.get("namespace"), str(output))
         if name == "import":
             value = arguments.get("path") or arguments.get("file")
             if not value:
                 raise self._json_error("path is required")
-            return self.import_jsonl(str(value), bool(arguments.get("dry_run", False)))
+            raw_version = arguments.get("schema_version", arguments.get("version"))
+            schema_version = 2 if raw_version is None else self._optional_int(raw_version, "schema_version")
+            if schema_version not in (1, 2):
+                raise self._json_error("schema_version must be 1 or 2")
+            dry_run = bool(arguments.get("dry_run", False))
+            ledger = arguments.get("ledger") or arguments.get("extra_ledger")
+            resolved_ledger = str(ledger) if ledger else None
+            if schema_version == 1:
+                return self.import_jsonl(str(value), dry_run, extra_ledger=resolved_ledger)
+            return self.import_jsonl_v2(
+                str(value),
+                dry_run=dry_run,
+                extra_ledger=resolved_ledger,
+            )
         if name == "integrations.status":
             return self.integrations_status()
         if name == "integrations.probe":
@@ -1979,6 +3086,20 @@ class KnowledgeService:
             raise ServiceError(
                 ErrorCode.BACKEND_UNAVAILABLE, "packaged skill resource is unavailable"
             ) from exc
+
+    def get_mentor_text(self) -> str:
+        try:
+            resource = importlib.resources.files("knowlage_mcp.resources").joinpath(MENTOR_RESOURCE_NAME)
+            return resource.read_text(encoding="utf-8")
+        except (OSError, ModuleNotFoundError):
+            # Until the packaged mentor resource is installed, use the repo copy
+            # when running from a source checkout. The packaged resource wins.
+            candidate = Path(__file__).resolve().parents[2] / "skills" / "knowlageMCP" / "mentor.md"
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8")
+            raise ServiceError(
+                ErrorCode.BACKEND_UNAVAILABLE, "packaged mentor resource is unavailable"
+            ) from None
 
 
 __all__ = ["EventBus", "KnowledgeService"]

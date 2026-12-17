@@ -20,10 +20,12 @@ SPDX-License-Identifier: ISC
 |  |                                                         |  |
 |  | KnowledgeService (single entry for all transports)      |  |
 |  |  identity / policy / knowledge / retrieval / review /   |  |
-|  |  evidence  (all limits and ACLs live here)              |  |
+|  |  topics / feedback / evidence / stats / workers         |  |
+|  |  (all limits and ACLs live here)                        |  |
 |  |                                                         |  |
 |  | SQLite (WAL, FK, busy timeout 5 s, single writer +      |  |
 |  | process lock file) + evidence dir + backup dir          |  |
+|  | + optional local off-host backup copy dir               |  |
 |  +---------------------------------------------------------+  |
 |  ^                       ^                                    |
 |  | UDS (admin JSON/line) | TCP, Bearer session token          |
@@ -60,6 +62,36 @@ service re-applies ACL, scope, and lifecycle from SQLite before showing it.
 The layer is off by default, adds no mandatory dependency, and opens no
 network connection at import or while disabled.
 
+### Memory v2 components
+
+- **Discovery and policy rows** (`discovery`, `revision_policy`) are written in
+  the same transaction as canonical revisions. Compact retrieval filters
+  namespaces, lifecycle, validity, tags, and applicability in SQL before
+  ranking, then fits the final serialized envelope to the byte budget.
+- **Change feed** (`change_events`, `change_cursors`) is commit-ordered and
+  content-free. Watermarks bind to principal, session, filter, grant
+  generation, database epoch, and expiry. Expiry, revocation, grant change, or
+  epoch rotation returns `CURSOR_RESTART` and requires fresh context.
+- **Task notes and feedback** are server-bound to the task family. Callers
+  never supply root or task identity. Notes stay out of search, summaries,
+  review, and export; feedback records one effective vote per family and
+  revision and never changes ranking through estimated savings.
+- **Topics and summaries** (`topics`, `summary_lines`, `summary_sources`) stay
+  inside one namespace. Reads recheck every source revision, and rebuilds use
+  generation compare-and-swap so delayed workers cannot publish stale lines.
+- **Background workers** process the outbox with bounded retries, dead-letter
+  limits, lease reclaim, summary rebuilds, note/event/cursor retention purge,
+  and orphan evidence cleanup. Maintenance runs without network or model calls
+  inside the writer transaction.
+- **Diagnostics counters** (`counters`) store coarse time, latency, and byte
+  buckets plus a keyed task pseudonym. They never store raw queries, claims, or
+  task labels. Operator reports suppress small groups and mark client labels
+  unverified.
+- **Backups and restore** carry manifest version 2 with schema, protocol,
+  epoch, grant generation, evidence, and deletion-ledger metadata. Restore
+  validates the snapshot, applies the merged ledger before serving, rotates the
+  epoch and grant generation, and invalidates sessions, leases, and cursors.
+
 ## What is authenticated, what is not
 
 - **Admin socket**: authenticated by the OS. The socket is mode 0600 in a
@@ -69,13 +101,19 @@ network connection at import or while disabled.
 - **Agent HTTP/MCP surface**: authenticated by a bearer session token issued at
   registration. The gateway stores only the SHA-256 hash of the token, compares
   it in constant time, and never logs or returns it.
-- **Registration**: not authenticated. Self-registration is open by default
-  (`identity.allow_self_registration = true`) and grants only the default
-  grants: read `shared` published entries, create `shared` candidate entries,
-  and review read-authorized entries. The `personal` namespace is never
+- **Registration**: not authenticated in the default profile. Self-registration
+  is open by default (`identity.allow_self_registration = true`) and grants only
+  the default grants: read `shared` published entries, create `shared` candidate
+  entries, and review read-authorized entries. The `personal` namespace is never
   auto-granted. Anyone who can reach the listener can obtain exactly those
   grants, which is why the listener binds to loopback by default and why
   reachability from untrusted networks must be deliberately enabled.
+- **Hardened profile**: optional `identity.hardened = true` with
+  `auth_provider = "trusted_transport"` requires a verified principal from a
+  trusted transport, denies anonymous enrollment, maps the principal to a
+  least-privilege reader grant using a non-reversible digest, and fails closed
+  when identity verification is unavailable. The default profile remains a
+  trusted single-operator deployment, not multi-tenant isolation.
 - **Host/Origin**: the gateway checks the `Host` header against
   `server.allowed_hosts` (default `127.0.0.1`, `localhost`,
   `host.containers.internal`) and rejects `Origin` headers unless allowlisted
@@ -101,22 +139,36 @@ network connection at import or while disabled.
 
 **Read path (context/search/detail)**
 
-1. `get_context` / `search` / `get_entry` resolve the session (bearer) and, on
-   a multiplexed bridge, the actor handle.
+1. `get_context` / `search` / `search_compact` / `get_entry` / `get_topic`
+   resolve the session (bearer) and, on a multiplexed bridge, the actor handle.
 2. The service enforces ACLs before ranking, restricts to compatible scope and
    current lifecycle, runs FTS5 (with exact-match handling for error text and
-   identifiers), ranks, dedupes shared lineage, and fits the response to the
-   byte budget. Archived and superseded revisions are hidden by default.
+   identifiers) and optional semantic channels, ranks deterministically, dedupes
+   shared lineage, and fits the response to the byte budget. Archived and
+   superseded revisions are hidden by default. Candidates are visible
+   immediately with `candidate` and `unverified` labels; verified context mode
+   excludes them.
+3. `get_context` in immediate or verified mode mints a change watermark in the
+   same read snapshot as the returned rows. `changes_since` pages durable events
+   after that watermark and rechecks grants, epoch, and expiry on every page.
+4. Protocol discovery (`get_protocol_info` and `GET /v1/protocol`) advertises
+   `memory_v2`, feature flags, limits, skill digests, and the mentor resource
+   without exposing private state.
 
-**Write path (record/propose_revision/record_outcome)**
+**Write path (record/propose_revision/capture_checkpoint/record_outcome)**
 
-1. Payloads are validated (unknown keys rejected), deduplicated by normalized
-   content hash within namespace/scope (an exact repeat returns the existing
-   entry ID instead of creating a new one), and stored as candidate revisions
-   with provenance.
+1. Payloads are validated (unknown keys rejected), deduplicated by versioned
+   semantic fingerprint within namespace/scope (an exact repeat returns the
+   existing entry ID or a duplicate action), and stored as candidate revisions
+   with provenance. Checkpoint batches validate all items before insert and
+   commit atomically.
 2. Optimistic concurrency: `propose_revision` requires `expected_revision`; a
-   stale value returns `REVISION_CONFLICT`. Idempotency keys make retried
-   writes return the original result instead of duplicating state.
+   stale value returns `REVISION_CONFLICT`. Publication uses compare-and-swap on
+   the current pointer. Idempotency keys bind to operation, principal,
+   namespace, and canonical request hash so retried writes return the original
+   result once and changed payloads conflict.
+3. Each revision transaction updates discovery, policy, FTS, change events,
+   summary invalidation, outbox work, and redacted audit state together.
 
 **Review path (mentor)**
 
@@ -130,6 +182,14 @@ network connection at import or while disabled.
    never approve its own revision or one it contributed to. A supporting review
    from an eligible reviewer with adequate evidence can publish that specific
    revision. Peer votes alone never publish.
+4. Priority tiers put credible contradictions and harmful feedback first,
+   followed by durable user corrections, frequently used weak claims,
+   expensive reproducible findings, stale claims, and consolidation. One lease
+   in ten reserves the oldest waiting item. Attempt exhaustion is visible and
+   operator requeue is audited.
+5. Mentors propose summaries, duplicates, corrections, specializations, or
+   generalizations with `review_consolidate`. Each proposal is a candidate or
+   draft for independent review; no consolidation path publishes.
 
 ## Single-writer model
 
@@ -155,12 +215,15 @@ peer-uid check.
 
 ## Restart policy
 
-A gateway restart invalidates all live sessions and review leases. It
-preserves agents, grants, knowledge entries, reviews, and the audit log.
-Agents register again after a restart; an old name or actor handle is not a
-resumption credential, and reconnecting must not pretend to be the old
-identity. Draft reviews whose leases expire across a restart are reassignable
-and are not marked successful.
+A gateway restart invalidates all live sessions, review leases, and page
+snapshots. It preserves agents, grants, knowledge entries, reviews, change
+events, and the audit log. Agents register again after a restart; an old name
+or actor handle is not a resumption credential, and reconnecting must not
+pretend to be the old identity. Draft reviews whose leases expire across a
+restart are reassignable and are not marked successful. Change watermarks are
+bound to the session and database epoch, so a client resumes by refreshing
+context and requesting a new watermark. Workers reclaim expired outbox leases
+and continue bounded retries after restart.
 
 ## Non-goals
 

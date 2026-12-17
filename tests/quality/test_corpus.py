@@ -117,7 +117,7 @@ def _seed(corpus: dict[str, Any], tmp_path: Path) -> Seeded:
     evidence = EvidenceStore(
         config.storage.evidence_dir, quota_bytes=8 * 1024 * 1024, max_object_bytes=1024 * 1024
     )
-    clock = ManualClock()
+    clock = ManualClock(1_767_225_600.0)
     service = KnowledgeService(config, database, evidence, clock=clock, monotonic=ManualClock(1000.0))
     service.bootstrap()
 

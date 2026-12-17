@@ -74,10 +74,14 @@ def test_record_creates_candidate_and_dedupes(env: ServiceEnv) -> None:
 def test_record_idempotency_key_returns_stored_response(env: ServiceEnv) -> None:
     session = env.session(env.register())
     first = _record(env, session, "idempotent claim", idempotency_key="key-1")
-    second = _record(env, session, "different claim", idempotency_key="key-1")
+    second = _record(env, session, "idempotent claim", idempotency_key="key-1")
     assert second.idempotent is True
     assert second.entry.entry_id == first.entry.entry_id
     assert second.entry.claim == first.entry.claim
+
+    with pytest.raises(ServiceError) as excinfo:
+        _record(env, session, "different claim", idempotency_key="key-1")
+    assert excinfo.value.code is ErrorCode.CONFLICT
 
     with pytest.raises(ServiceError) as excinfo:
         env.service.propose_revision(
@@ -556,12 +560,25 @@ def test_record_outcome_usage_and_validation(env: ServiceEnv) -> None:
     repeat = env.service.record_outcome(
         session,
         RecordOutcomeRequest(
-            outcome="failure",
+            outcome="success",
+            task_label="build",
             revision_ids=(revision_id,),
+            notes="worked",
             idempotency_key="outcome-1",
         ),
     )
     assert repeat.outcome_id == outcome.outcome_id
+
+    with pytest.raises(ServiceError) as excinfo:
+        env.service.record_outcome(
+            session,
+            RecordOutcomeRequest(
+                outcome="failure",
+                revision_ids=(revision_id,),
+                idempotency_key="outcome-1",
+            ),
+        )
+    assert excinfo.value.code is ErrorCode.CONFLICT
 
     with pytest.raises(ServiceError) as excinfo:
         env.service.record_outcome(

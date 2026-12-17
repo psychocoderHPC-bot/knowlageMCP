@@ -16,6 +16,7 @@ import os
 import shutil
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ from .config import (
     write_config_atomic,
 )
 from .db import Database
+from .evidence import redact_text
+from .migrations import MAX_VERSION
+from .ops import validate_identity_profile
 
 UNIT_NAME = "knowlage-mcp-gateway.service"
 SYSTEMD_TARGET = Path("systemd/user") / UNIT_NAME
@@ -300,7 +304,7 @@ def run_bootstrap(
             return 1
         write_config = True
 
-    problems = validate_config(config)
+    problems = [*validate_config(config), *validate_identity_profile(config)]
     if problems:
         print_fn("configuration is invalid:")
         for problem in problems:
@@ -334,12 +338,25 @@ def run_bootstrap(
 
     try:
         database = Database(config.storage.database)
+        current_version = database.schema_version()
+        if 0 < current_version < MAX_VERSION:
+            from .backup import create_pre_upgrade_backup
+            from .evidence import EvidenceStore
+
+            upgrade_evidence = EvidenceStore(
+                Path(config.storage.evidence_dir),
+                quota_bytes=config.storage.evidence_quota_bytes,
+                max_object_bytes=config.limits.evidence_object_bytes,
+            )
+            snapshot = create_pre_upgrade_backup(config, database, upgrade_evidence, clock=time.time)
+            if snapshot is not None:
+                print_fn(f"pre-upgrade backup created before schema {current_version} -> {MAX_VERSION}")
         version = database.migrate()
         database.close()
         with contextlib.suppress(OSError):
             os.chmod(config.storage.database, 0o600)
     except Exception as exc:
-        print_fn(f"database initialization failed: {exc}")
+        print_fn(f"database initialization failed: {redact_text(str(exc))}")
         return 1
     print_fn(f"database ready at {config.storage.database} (schema {version})")
 

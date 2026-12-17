@@ -99,6 +99,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"bootstrap failed: {exc}", file=sys.stderr)
             return 1
     try:
+        try:
+            from .config import load_config
+            from .ops import validate_identity_profile
+
+            loaded = load_config(Path(args.config) if args.config else None)
+        except Exception:
+            loaded = None
+        if loaded is not None:
+            problems = validate_identity_profile(loaded)
+            if problems:
+                print("configuration is invalid: " + "; ".join(problems), file=sys.stderr)
+                return 1
         return run_gateway_from_path(args.config)
     except KeyboardInterrupt:
         return 130

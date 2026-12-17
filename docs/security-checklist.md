@@ -133,9 +133,91 @@ the test functions that exercise that guarantee.
 | Audit events persist and are streamable after restart | `src/knowlage_mcp/policy.py` `audit` | `tests/integration/test_admin.py::test_watch_receives_audit_event`, `tests/unit/test_service.py::test_event_bus_publishes_registration_events` |
 | SIGTERM exits zero and removes the socket | `src/knowlage_mcp/admin.py` `AdminServer.stop` | `tests/security/test_faults.py::test_sigterm_exits_zero_and_removes_the_socket` |
 
+## 13. Memory v2 visibility and change feed
+
+| Guarantee | Enforcement | Regression test |
+|---|---|---|
+| A committed candidate is immediately visible across compact search, context, feed, and detail | `src/knowlage_mcp/retrieval.py` compact lanes, `src/knowlage_mcp/knowledge.py` discovery and events | `tests/unit/test_persistence_v2.py::test_v01_candidate_is_discoverable_and_in_feed_immediately`, `tests/unit/test_retrieval_v2.py::test_V01_candidate_immediately_visible_and_watermark_feed` |
+| Verified context mode excludes candidates and pending corrections while retaining the publication | `src/knowlage_mcp/retrieval.py` `get_context` | `tests/unit/test_retrieval_v2.py::test_V03_correction_visible_alongside_publication_and_verified_warning` |
+| Unreadable and private namespaces leak no content, IDs, counts, hints, or warnings | `src/knowlage_mcp/retrieval.py` SQL eligibility, `src/knowlage_mcp/policy.py` | `tests/unit/test_retrieval_v2.py::test_V02_no_leak_without_permission_and_private_namespace` |
+| Partial writes roll back atomically with no FTS, discovery, event, or review row | `src/knowlage_mcp/knowledge.py` transaction handling | `tests/unit/test_persistence_v2.py::test_v05_partial_write_is_invisible_and_rolls_back` |
+| Competing approvals cannot overwrite a newer accepted base | `src/knowlage_mcp/review.py` publication CAS, SQLite pointer trigger | `tests/unit/test_persistence_v2.py::test_v04_competing_approvals_cannot_overwrite_newer_base`, `tests/unit/test_review_topics_v2.py::test_competing_approval_cas_raises_and_keeps_newer_base` |
+| Change cursors bind to principal, session, filter, grants, DB epoch, and expiry; restart is mandatory after invalidation | `src/knowlage_mcp/knowledge.py` `changes_since`, `issue_watermark`, `src/knowlage_mcp/retrieval.py` page snapshots | `tests/unit/test_persistence_v2.py::test_v07_feed_pages_in_commit_order_without_missing_new_events`, `tests/unit/test_persistence_v2.py::test_change_feed_restarts_on_grant_change_and_hides_unauthorized_events`, `tests/unit/test_retrieval_v2.py::test_V08_cursor_restarts_on_expiry_revocation_and_epoch` |
+| Revocation and forgetting block cached detail, summary, feed, idempotency, and cursor payloads | `src/knowlage_mcp/service.py` session recheck before replay, `src/knowlage_mcp/knowledge.py` forget purge | `tests/unit/test_persistence_v2.py::test_v08_revocation_and_forgetting_block_cached_state`, `tests/unit/test_retrieval_v2.py::test_V08_cursor_restarts_on_expiry_revocation_and_epoch`, `tests/integration/test_mcp_v2.py::test_http_mcp_stdio_parity_and_revocation_no_cached_payload` |
+
+## 14. Compact retrieval, budgets, and scope
+
+| Guarantee | Enforcement | Regression test |
+|---|---|---|
+| SQL eligibility limits run before top-K; compact paths use discovery and FTS indexes | `src/knowlage_mcp/retrieval.py` compact query builder | `tests/unit/test_retrieval_v2.py::test_explain_query_plan_uses_indexes_for_compact_candidates` |
+| Known scope mismatches are excluded and broad/unknown semantics never widen silently | `src/knowlage_mcp/policy.py` `match_applicability`, normalization | `tests/unit/test_retrieval_v2.py::test_R04_applicability_matrix_direct`, `tests/unit/test_retrieval_v2.py::test_R04_casing_and_contradictory_encoding` |
+| Half-open validity applies across every read path | `src/knowlage_mcp/retrieval.py`, `src/knowlage_mcp/topics.py`, `src/knowlage_mcp/knowledge.py` | `tests/unit/test_retrieval_v2.py::test_R03_half_open_validity_boundaries_across_search_paths` |
+| Oversized first results never hide later short results; final serialized envelopes fit the budget | `src/knowlage_mcp/retrieval.py` budgeting, `src/knowlage_mcp/budget.py` | `tests/unit/test_retrieval_v2.py::test_R02_oversized_first_result_does_not_hide_short_result`, `tests/unit/test_retrieval_v2.py::test_R07_serialized_envelope_budget_tokens_utf8_and_pagination` |
+| Conflicting candidates under a tiny budget stay marked or paired, never unqualified | `src/knowlage_mcp/retrieval.py` conflict handling | `tests/unit/test_retrieval_v2.py::test_R06_conflicting_candidate_under_tiny_budget_is_marked` |
+| Stale, unreadable, superseded, and forgotten vector hits are rejected even if reranked first | `src/knowlage_mcp/retrieval.py` canonical recheck before merge | `tests/unit/test_retrieval_v2.py::test_R08_stale_vector_hits_rejected_and_unavailable_falls_back` |
+| Related hints require read access and remain advisory | `src/knowlage_mcp/retrieval.py` `find_related` | `tests/unit/test_retrieval_v2.py::test_find_related_hints_are_authorized_and_advisory` |
+| Broad applicability writes require operator authority | `src/knowlage_mcp/policy.py` `can_broaden` and writer checks | `tests/unit/test_retrieval_v2.py::test_policy_can_broaden_requires_operator` |
+
+## 15. Capture, task notes, feedback, and trust downgrade
+
+| Guarantee | Enforcement | Regression test |
+|---|---|---|
+| Checkpoint batches validate all items before insert and charge quota only for new revisions | `src/knowlage_mcp/knowledge.py` `capture_checkpoint` | `tests/unit/test_persistence_v2.py::test_c02_batch_validation_rollback_and_quota_charge`, `tests/unit/test_persistence_v2.py::test_duplicate_items_within_batch_resolve_deterministically` |
+| Idempotent replay returns one authorized result and changed payload conflicts | `src/knowlage_mcp/knowledge.py` request-hash binding | `tests/unit/test_persistence_v2.py::test_v06_idempotency_replays_once_and_rejects_changed_payload` |
+| Secrets are rejected or redacted; stored instructions stay inert data; oversize writes fail | `src/knowlage_mcp/knowledge.py`, `src/knowlage_mcp/evidence.py` redaction and scans | `tests/unit/test_persistence_v2.py::test_c04_bounds_secrets_and_inert_text` |
+| Task notes stay private to the task family, bounded, expiring, and out of FTS | `src/knowlage_mcp/knowledge.py` task binding, `src/knowlage_mcp/mcp_server.py` typed args | `tests/unit/test_persistence_v2.py::test_c05_task_notes_are_private_bounded_expiring_and_out_of_fts`, `tests/integration/test_mcp_v2.py::test_task_notes_and_foreign_identity_rejected` |
+| Feedback requires a registered task and keeps one effective vote per family and revision | `src/knowlage_mcp/feedback.py`, `src/knowlage_mcp/service.py` | `tests/unit/test_persistence_v2.py::test_feedback_one_effective_vote_and_visibility`, `tests/integration/test_mcp_v2.py::test_record_feedback_effective_votes_and_task_requirement` |
+
+## 16. Review, topics, and consolidation
+
+| Guarantee | Enforcement | Regression test |
+|---|---|---|
+| Only an eligible non-family reviewer with a current lease publishes; copied reports and repeated votes add no confidence | `src/knowlage_mcp/review.py` eligibility and submission checks | `tests/unit/test_review_topics_v2.py::test_review_priority_tiers_and_starvation_reservation`, `tests/unit/test_review_topics_v2.py::test_review_lease_id_capability_and_evidence_class_rules` |
+| Inconclusive attempts exhaust visibly and operator requeue is audited | `src/knowlage_mcp/review.py` `requeue_job`, service admin dispatch | `tests/unit/test_review_topics_v2.py::test_inconclusive_requeue_and_operator_requeue_audit` |
+| Contradictions keep both sides and reject environment-mismatched disproval | `src/knowlage_mcp/review.py` | `tests/unit/test_review_topics_v2.py::test_contradiction_preserves_base_and_rejects_environment_mismatch` |
+| Topic reads recheck every source, block stale or forgotten generations, and fit the budget | `src/knowlage_mcp/topics.py` `get_topic`, `rebuild_topic` | `tests/unit/test_review_topics_v2.py::test_rebuild_get_topic_stale_blocking_and_budget`, `tests/unit/test_review_topics_v2.py::test_review_publication_invalidates_linked_topic_and_forget_blocks_read` |
+| Parent cycles, cross-namespace summaries, and self-authored consolidation are rejected; proposals never self-publish | `src/knowlage_mcp/topics.py`, SQLite topic triggers | `tests/unit/test_review_topics_v2.py::test_topic_slug_aliases_resolution_and_cycle_guard`, `tests/unit/test_review_topics_v2.py::test_review_consolidate_mentor_only_independent_review_and_m06_rejections` |
+
+## 17. Operations, backup, statistics, and hardened identity
+
+| Guarantee | Enforcement | Regression test |
+|---|---|---|
+| Backup manifests verify checksums, evidence inventory, schema, and ledger; corrupt snapshots are refused before restore | `src/knowlage_mcp/backup.py` `create`, `verify`, `restore` | `tests/unit/test_ops_backup_v2.py::test_backup_manifest_v2_roundtrip_and_corrupt_restore` |
+| Backup failures return structured redacted errors and clean temporary state | `src/knowlage_mcp/backup.py` error mapping | `tests/unit/test_ops_backup_v2.py::test_backup_failure_is_structured_and_cleans_temporary` |
+| Restore applies the merged ledger, rotates epoch/grant generation, and invalidates sessions, leases, and cursors | `src/knowlage_mcp/backup.py`, `src/knowlage_mcp/knowledge.py` purge helpers | `tests/unit/test_ops_backup_v2.py::test_restore_applies_merged_ledger_invalidates_state_and_preserves_kept`, `tests/unit/test_ops_backup_v2.py::test_restore_refuses_symlink_nonempty_and_running_db` |
+| Pre-upgrade backup runs before older-schema migration and can be disabled explicitly | `src/knowlage_mcp/backup.py` `create_pre_upgrade_backup`, bootstrap | `tests/unit/test_ops_backup_v2.py::test_read_deletion_ledger_formats_and_pre_upgrade_backup` |
+| Hardened mode fails closed, denies anonymous enrollment, maps principals to least privilege, and enforces expiry/revocation | `src/knowlage_mcp/identity.py`, `src/knowlage_mcp/ops.py` profile validation | `tests/unit/test_ops_identity_v2.py::test_hardened_startup_fails_closed_on_misconfigured_provider`, `tests/unit/test_ops_identity_v2.py::test_hardened_denies_anonymous_and_least_privilege_verified_principal`, `tests/unit/test_ops_identity_v2.py::test_hardened_lifecycle_existing_expiry_and_revocation` |
+| Statistics use aggregate buckets and keyed pseudonyms, suppress small groups, and never expose claims or queries | `src/knowlage_mcp/stats.py`, `src/knowlage_mcp/service.py` operator check | `tests/unit/test_stats_v2.py::test_record_counter_buckets_pseudonym_and_redaction`, `tests/unit/test_stats_v2.py::test_min_group_suppression_counts_small_groups`, `tests/unit/test_stats_v2.py::test_compute_metrics_do_not_leak_claim_or_query` |
+| Diagnostics stay redacted and expose no claims, tokens, or host paths | `src/knowlage_mcp/ops.py` `diagnostics` | `tests/unit/test_ops_workers_v2.py::test_ops_diagnostics_redacted_summary` |
+| Workers bound retries and queues, reclaim expired leases, and keep maintenance idempotent | `src/knowlage_mcp/workers.py` | `tests/unit/test_ops_workers_v2.py::test_workers_outbox_idempotent_retry_dead_and_reclaim`, `tests/unit/test_ops_workers_v2.py::test_workers_queue_bound_marks_excess_dead` |
+| Transfer v2 excludes task notes and derived state, respects the deletion ledger, and rebuilds derived rows on import, including through the operator export/import path | `src/knowlage_mcp/transfer.py`, `src/knowlage_mcp/service.py` `admin_dispatch` | `tests/unit/test_ops_transfer_v2.py::test_export_v2_excludes_private_and_derived_state_and_import_rebuilds`, `tests/unit/test_ops_transfer_v2.py::test_import_respects_ledger_bounds_and_legacy_v1`, `tests/unit/test_ops_export_import_wiring.py::test_admin_dispatch_exports_v2_roundtrip_and_exclusions` |
+| Packaged skill and mentor copies stay byte-identical and the wheel ships exact resources | `src/knowlage_mcp/resources/`, `scripts/sync_skills.py`, package config | `tests/test_skill_distribution.py::test_packaged_and_generated_skill_copies_are_exact_bytes`, `tests/test_skill_distribution.py::test_sync_script_check_and_drift_detection`, `tests/test_skill_distribution.py::test_wheel_exposes_exact_skill_resources` |
+| Protocol discovery exposes capabilities, limits, and skill digests without private state, and operator stats prevent normal-agent access | `src/knowlage_mcp/service.py` `get_protocol_info`, `get_memory_stats`; `src/knowlage_mcp/gateway.py` `/v1/protocol` | `tests/integration/test_mcp_v2.py::test_tool_registry_and_protocol_capabilities`, `tests/integration/test_mcp_v2.py::test_admin_socket_knowledge_stats_operator_bypass` |
+
+## Hardened identity boundary notes
+
+- The default profile is a trusted single-operator deployment. Self-registration
+  does not authenticate independent people, and multiple identities from one
+  process are not detected as Sybil behavior.
+- Hardened mode gives identity independence only when the deployment runs a
+  trusted transport that verifies the principal and strips client-supplied
+  copies of `identity.principal_header`. The gateway trusts that header only
+  when `hardened = true`, `auth_provider = "trusted_transport"`, and the
+  request is marked transport-verified.
+- The gateway stores a non-reversible SHA-256 principal digest in agent
+  metadata and audit rows, never the raw principal, token, or ticket.
+- Review independence derives from trusted identity bindings and provenance.
+  Copied reports, repeated model agreement, or a different display name never
+  prove independence.
+- External embeddings, reranking, and extraction stay disabled by default and
+  require explicit operator enablement plus namespace-specific permission for
+  private text. Telemetry is disabled and stores aggregate counters only.
+
 ## Operator exposure checklist
 
 When exposing the gateway beyond loopback, follow the steps in
 [operations.md](operations.md#exposing-the-gateway-beyond-loopback). Every
 non-loopback binding must keep `allowed_hosts` and `allowed_origins` explicit
 and must not widen the admin surface, which stays on the Unix socket only.
+Review the hardened identity checklist above before sharing a gateway among
+untrusted users, and never describe the default profile as multi-tenant.

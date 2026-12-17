@@ -100,6 +100,49 @@ class AdminClient:
             details=error.get("details"),
         )
 
+    # -- convenience wrappers -------------------------------------------
+    def knowledge_stats(self, *, days: int = 30, namespaces: list[str] | None = None) -> Any:
+        return self.call("knowledge.stats", {"days": int(days), "namespaces": list(namespaces or [])})
+
+    def review_requeue(self, job_id: str, reason: str = "operator requeue") -> Any:
+        return self.call("review.requeue", {"job_id": job_id, "reason": reason})
+
+    def topic_rebuild(self, topic_id: str, namespace: str | None = None) -> Any:
+        return self.call("topic.rebuild", {"topic_id": topic_id, "namespace": namespace})
+
+    def backup_restore(self, path: str, destination: str, ledger: str | None = None) -> Any:
+        return self.call(
+            "backup.restore",
+            {"path": path, "destination": destination, "ledger": ledger},
+        )
+
+    def export_jsonl(
+        self,
+        namespace: str | None,
+        path: str,
+        *,
+        schema_version: int | None = None,
+    ) -> Any:
+        arguments: dict[str, Any] = {"namespace": namespace, "path": path}
+        if schema_version is not None:
+            arguments["schema_version"] = int(schema_version)
+        return self.call("export", arguments)
+
+    def import_jsonl(
+        self,
+        path: str,
+        *,
+        dry_run: bool = False,
+        schema_version: int | None = None,
+        ledger: str | None = None,
+    ) -> Any:
+        arguments: dict[str, Any] = {"path": path, "dry_run": bool(dry_run)}
+        if schema_version is not None:
+            arguments["schema_version"] = int(schema_version)
+        if ledger is not None:
+            arguments["ledger"] = ledger
+        return self.call("import", arguments)
+
     def watch(self, callback: Callable[[dict[str, Any]], bool | None]) -> None:
         """Stream events until the callback returns ``False`` or the server closes."""
         request = {"id": self._next_request_id(), "cmd": "watch", "args": {}}

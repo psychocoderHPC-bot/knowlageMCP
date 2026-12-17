@@ -20,6 +20,7 @@ API_VERSION = "v1"
 HTTP_PREFIX = f"/{API_VERSION}"
 
 ROUTE_HEALTH = f"{HTTP_PREFIX}/health"
+ROUTE_PROTOCOL = f"{HTTP_PREFIX}/protocol"
 ROUTE_REGISTER = f"{HTTP_PREFIX}/bridge/register"
 ROUTE_MENTOR = f"{HTTP_PREFIX}/bridge/mentor"
 ROUTE_ENROLLMENT = f"{HTTP_PREFIX}/bridge/enrollment/{{request_id}}"
@@ -34,6 +35,8 @@ HEADER_ACTOR_HANDLE = "X-Actor-Handle"
 HEADER_EVIDENCE_NAME = "X-Evidence-Name"
 #: Header carrying the client's bridge/MCP protocol version.
 HEADER_PROTOCOL = "X-Knowlage-Protocol"
+#: Internal marker set by the gateway only for transport-verified requests.
+HEADER_TRANSPORT_VERIFIED = "X-Knowlage-Transport-Verified"
 
 AUTH_SCHEME = "Bearer"
 
@@ -152,6 +155,28 @@ class HealthResponse(_WireModel):
     uptime_s: float = 0.0
 
 
+class ProtocolResponse(_WireModel):
+    """Negotiated protocol discovery for bridges and MCP clients.
+
+    Kept separate from the minimal ``/v1/health`` probe so the legacy health
+    response stays byte-compatible while upgrade clients learn capabilities.
+    """
+
+    name: str = "knowlageMCP"
+    version: str = __version__
+    protocol_version: str = PROTOCOL_VERSION
+    schema_version: int
+    tool_names: tuple[str, ...] = ()
+    resource_uri: str | None = None
+    features: tuple[str, ...] = ()
+    capabilities: tuple[str, ...] = ()
+    limits: dict[str, int] = Field(default_factory=dict)
+    skill_digest: str | None = None
+    mentor_uri: str | None = None
+    mentor_digest: str | None = None
+    startup_instructions: str | None = None
+
+
 def error_envelope(exc: ServiceError) -> ToolEnvelope:
     """Map a service failure to the uniform bridge envelope."""
     return ToolEnvelope.from_error(exc)
@@ -192,6 +217,7 @@ __all__ = [
     "HEADER_ACTOR_HANDLE",
     "HEADER_EVIDENCE_NAME",
     "HEADER_PROTOCOL",
+    "HEADER_TRANSPORT_VERIFIED",
     "HTTP_PREFIX",
     "ROUTE_CLOSE",
     "ROUTE_ENROLLMENT",
@@ -199,6 +225,7 @@ __all__ = [
     "ROUTE_EVIDENCE_ITEM",
     "ROUTE_HEALTH",
     "ROUTE_MENTOR",
+    "ROUTE_PROTOCOL",
     "ROUTE_REGISTER",
     "ROUTE_TOOLS",
     "CloseResponse",
@@ -207,6 +234,7 @@ __all__ = [
     "EvidenceUploadResponse",
     "HealthResponse",
     "MentorHttpRequest",
+    "ProtocolResponse",
     "RegisterRequest",
     "RegisterResponse",
     "ToolEnvelope",

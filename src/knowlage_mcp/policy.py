@@ -14,12 +14,22 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from .db import iso
-from .models import ErrorCode, NamespaceRole, ServiceError
+from .models import (
+    SCOPE_DIMENSIONS,
+    ErrorCode,
+    NamespaceRole,
+    Scope,
+    ScopeDimension,
+    ServiceError,
+)
 
 #: Total order over namespace roles. Higher is more privileged.
 ROLE_RANK: dict[NamespaceRole, int] = {
@@ -69,6 +79,19 @@ def namespace_kind(conn: sqlite3.Connection, namespace: str) -> str | None:
     return None if row is None else str(row["kind"])
 
 
+def namespace_kinds(conn: sqlite3.Connection, namespaces: Iterable[str]) -> dict[str, str]:
+    """Resolve several namespace kinds in one bounded query."""
+    unique = [str(namespace) for namespace in dict.fromkeys(namespaces)]
+    if not unique:
+        return {}
+    placeholders = ",".join("?" for _ in unique)
+    rows = conn.execute(
+        f"SELECT name, kind FROM namespaces WHERE name IN ({placeholders})",
+        tuple(unique),
+    ).fetchall()
+    return {str(row["name"]): str(row["kind"]) for row in rows}
+
+
 def require_namespace(conn: sqlite3.Connection, namespace: str) -> str:
     kind = namespace_kind(conn, namespace)
     if kind is None:
@@ -115,9 +138,13 @@ def effective_role(
 
 def readable_namespaces(conn: sqlite3.Connection, agent_id: str, at: datetime) -> dict[str, NamespaceRole]:
     """Return namespaces the agent may read, with the role that permits it."""
+    grants = effective_grants(conn, agent_id, at)
+    if not grants:
+        return {}
+    kinds = namespace_kinds(conn, grants)
     readable: dict[str, NamespaceRole] = {}
-    for namespace, role in effective_grants(conn, agent_id, at).items():
-        kind = namespace_kind(conn, namespace)
+    for namespace, role in grants.items():
+        kind = kinds.get(namespace)
         if kind is None:
             continue
         if kind == PERSONAL_KIND:
@@ -164,7 +191,9 @@ def can_mentor(conn: sqlite3.Connection, agent_id: str, namespace: str, at: date
 
 def require_read(conn: sqlite3.Connection, agent_id: str, namespace: str, at: datetime) -> None:
     if not can_read(conn, agent_id, namespace, at):
-        raise ServiceError(ErrorCode.FORBIDDEN, f"not authorized to read namespace {namespace!r}")
+        # The error never echoes the namespace name: callers must not learn
+        # whether an unreadable namespace exists.
+        raise ServiceError(ErrorCode.FORBIDDEN, "not authorized to read the requested namespace")
 
 
 def require_write(conn: sqlite3.Connection, agent_id: str, namespace: str, at: datetime) -> None:
@@ -175,6 +204,325 @@ def require_write(conn: sqlite3.Connection, agent_id: str, namespace: str, at: d
 def require_review(conn: sqlite3.Connection, agent_id: str, namespace: str, at: datetime) -> None:
     if not can_review(conn, agent_id, namespace, at):
         raise ServiceError(ErrorCode.REVIEW_INELIGIBLE, f"reviewer role required in namespace {namespace!r}")
+
+
+class ScopeMatch(StrEnum):
+    """Scope matching mode for compact retrieval.
+
+    ``strict`` preserves the legacy exact ``Scope`` semantics. ``applicable``
+    requires every concrete query dimension to be matched by a concrete value
+    or an explicit ``applies_all`` declaration, and returns stored concrete
+    values that the query left unspecified as qualified results. ``exploratory``
+    additionally admits stored-unknown dimensions as clearly labelled leads.
+    """
+
+    STRICT = "strict"
+    APPLICABLE = "applicable"
+    EXPLORATORY = "exploratory"
+
+
+class _PolicyModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Applicability(_PolicyModel):
+    """Three-state applicability: concrete constraints plus explicit wildcards.
+
+    A dimension present in ``constraints`` is exact, a dimension listed in
+    ``applies_all`` is deliberately unrestricted, and an absent dimension is
+    unknown. Contradictory encodings are representable so that the matcher can
+    reject them with an inspection reason (writers reject them earlier).
+    """
+
+    constraints: Scope = Field(default_factory=Scope)
+    applies_all: tuple[ScopeDimension, ...] = ()
+
+
+class ApplicabilityMatch(_PolicyModel):
+    """Inspectable outcome of matching one stored applicability."""
+
+    applicability: float = 0.0
+    included: bool = False
+    qualified: bool = False
+    matched_dimensions: tuple[str, ...] = ()
+    missing_dimensions: tuple[str, ...] = ()
+    mismatch_dimensions: tuple[str, ...] = ()
+    reason: str = ""
+
+
+def _dimension_name(dimension: ScopeDimension | str) -> str:
+    if isinstance(dimension, ScopeDimension):
+        return dimension.value
+    try:
+        return ScopeDimension(str(dimension)).value
+    except ValueError as exc:
+        raise ServiceError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"unknown scope dimension: {dimension!r}",
+        ) from exc
+
+
+def normalize_dimension(dimension: ScopeDimension | str, value: str) -> str:
+    """Normalize a scope dimension value for applicability comparisons.
+
+    Opaque identifiers are case-sensitive: ``commit`` keeps its exact stripped
+    value. The other dimensions (repository, project, version, compiler,
+    backend, host) are case-insensitive and whitespace-trimmed. No fuzzy,
+    prefix, or range matching is performed.
+    """
+    name = _dimension_name(dimension)
+    cleaned = value.strip()
+    if name == ScopeDimension.COMMIT.value:
+        return cleaned
+    return cleaned.casefold()
+
+
+def _applicability_from_dimensions(raw: Mapping[str, Any]) -> Applicability:
+    exact: dict[str, str] = {}
+    applied: list[ScopeDimension] = []
+    dimensions = raw.get("dimensions")
+    if isinstance(dimensions, Mapping):
+        for name in SCOPE_DIMENSIONS:
+            entry = dimensions.get(name)
+            if not isinstance(entry, Mapping):
+                continue
+            state = str(entry.get("state", "unknown"))
+            if state == "all":
+                applied.append(ScopeDimension(name))
+            elif state == "exact":
+                value = entry.get("value")
+                if value is not None:
+                    exact[name] = str(value)
+        return Applicability(
+            constraints=Scope.model_validate(exact),
+            applies_all=tuple(applied),
+        )
+    # Older or hand-written encodings may carry ``constraints``/``scope`` and
+    # ``applies_all`` directly.
+    raw_constraints = raw.get("constraints", raw.get("scope", {}))
+    raw_applied = raw.get("applies_all", [])
+    if isinstance(raw_constraints, Mapping):
+        exact = {str(k): str(v) for k, v in raw_constraints.items() if v is not None}
+    if isinstance(raw_applied, (list, tuple)):
+        for item in raw_applied:
+            try:
+                applied.append(ScopeDimension(str(item)))
+            except ValueError:
+                continue
+    return Applicability(
+        constraints=Scope.model_validate(exact),
+        applies_all=tuple(dict.fromkeys(applied)),
+    )
+
+
+def applicability_from_stored(raw: Applicability | Mapping[str, Any] | str | None) -> Applicability:
+    """Parse an ``Applicability`` or the stored JSON representation used in SQL."""
+    if isinstance(raw, Applicability):
+        return raw
+    if raw is None:
+        return Applicability()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return Applicability()
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return Applicability()
+        if isinstance(parsed, Mapping):
+            return _applicability_from_dimensions(parsed)
+        return Applicability()
+    if isinstance(raw, Mapping):
+        return _applicability_from_dimensions(raw)
+    return Applicability()
+
+
+def _concrete_values(value: Scope) -> dict[str, str]:
+    present: dict[str, str] = {}
+    for name in SCOPE_DIMENSIONS:
+        raw = getattr(value, name)
+        if raw is not None and str(raw).strip():
+            present[name] = str(raw)
+    return present
+
+
+def match_applicability(
+    stored: Applicability | Mapping[str, Any] | str,
+    query_scope: Scope,
+    *,
+    mode: ScopeMatch = ScopeMatch.APPLICABLE,
+) -> ApplicabilityMatch:
+    """Match stored applicability against a query scope without scope expansion.
+
+    The seven dimensions are evaluated independently with explicit tri-state
+    semantics. Known mismatches are excluded in every mode. Unknown stored
+    constraints never satisfy a concrete query requirement in ``strict`` or
+    ``applicable``; ``exploratory`` admits them as qualified leads (A=0.6).
+    """
+    resolved_mode = ScopeMatch(mode)
+    applicability = applicability_from_stored(stored)
+    concrete_stored = _concrete_values(applicability.constraints)
+    concrete_query = _concrete_values(query_scope)
+    applied = {_dimension_name(dimension) for dimension in applicability.applies_all}
+    contradictory = tuple(name for name in SCOPE_DIMENSIONS if name in concrete_stored and name in applied)
+    if contradictory:
+        return ApplicabilityMatch(
+            applicability=0.0,
+            included=False,
+            qualified=False,
+            matched_dimensions=(),
+            missing_dimensions=(),
+            mismatch_dimensions=contradictory,
+            reason="contradictory applicability encoding: " + ",".join(contradictory),
+        )
+
+    matched: list[str] = []
+    missing: list[str] = []
+    mismatched: list[str] = []
+    unknown_for_query: list[str] = []
+    unqueried_constraint: list[str] = []
+    broad_for_query: list[str] = []
+
+    for name in SCOPE_DIMENSIONS:
+        stored_value = concrete_stored.get(name)
+        query_value = concrete_query.get(name)
+        in_all = name in applied
+        if stored_value is not None and query_value is not None:
+            if normalize_dimension(name, stored_value) == normalize_dimension(name, query_value):
+                matched.append(name)
+            else:
+                mismatched.append(name)
+        elif stored_value is not None and query_value is None:
+            unqueried_constraint.append(name)
+            missing.append(name)
+        elif stored_value is None and query_value is not None:
+            if in_all:
+                broad_for_query.append(name)
+                matched.append(name)
+            else:
+                unknown_for_query.append(name)
+                missing.append(name)
+        # Both absent: unknown on both sides imposes no requirement.
+
+    if mismatched:
+        return ApplicabilityMatch(
+            applicability=0.0,
+            included=False,
+            qualified=False,
+            matched_dimensions=tuple(matched),
+            missing_dimensions=tuple(missing),
+            mismatch_dimensions=tuple(mismatched),
+            reason="scope mismatch: " + ",".join(mismatched),
+        )
+
+    broad_used = bool(applied)
+    if resolved_mode is ScopeMatch.STRICT:
+        # Legacy exact filter: concrete query dimensions need concrete stored
+        # matches; explicit applies_all and unknown stored values cannot satisfy
+        # them. Stored extra concrete dimensions are ignored as in Scope.satisfies.
+        unresolved = tuple(name for name in SCOPE_DIMENSIONS if name in unknown_for_query)
+        unresolved_broad = tuple(
+            name for name in SCOPE_DIMENSIONS if name in broad_for_query and name not in concrete_stored
+        )
+        if unresolved_broad:
+            return ApplicabilityMatch(
+                applicability=0.0,
+                included=False,
+                qualified=False,
+                matched_dimensions=tuple(matched),
+                missing_dimensions=tuple(missing),
+                mismatch_dimensions=unresolved_broad,
+                reason="explicit broader scope not allowed in strict mode: " + ",".join(unresolved_broad),
+            )
+        if unresolved:
+            return ApplicabilityMatch(
+                applicability=0.0,
+                included=False,
+                qualified=False,
+                matched_dimensions=tuple(matched),
+                missing_dimensions=tuple(unresolved),
+                mismatch_dimensions=(),
+                reason="unknown stored constraint: " + ",".join(unresolved),
+            )
+        # applies_all on dimensions the query did not mention is not a query
+        # requirement; strict keeps the concrete match value.
+        return ApplicabilityMatch(
+            applicability=1.0,
+            included=True,
+            qualified=False,
+            matched_dimensions=tuple(matched),
+            missing_dimensions=(),
+            mismatch_dimensions=(),
+            reason="exact scope match",
+        )
+
+    if resolved_mode is ScopeMatch.APPLICABLE:
+        if unknown_for_query:
+            return ApplicabilityMatch(
+                applicability=0.0,
+                included=False,
+                qualified=False,
+                matched_dimensions=tuple(matched),
+                missing_dimensions=tuple(unknown_for_query),
+                mismatch_dimensions=(),
+                reason="unknown stored constraint: " + ",".join(unknown_for_query),
+            )
+        qualified = bool(unqueried_constraint)
+        score = 0.6 if qualified else (0.9 if broad_used else 1.0)
+        reason = (
+            "qualified: query did not specify " + ",".join(unqueried_constraint)
+            if qualified
+            else ("explicit broader scope" if broad_used else "exact scope match")
+        )
+        return ApplicabilityMatch(
+            applicability=score,
+            included=True,
+            qualified=qualified,
+            matched_dimensions=tuple(matched),
+            missing_dimensions=tuple(unqueried_constraint),
+            mismatch_dimensions=(),
+            reason=reason,
+        )
+
+    # Exploratory: unknown stored constraints for concrete query dimensions and
+    # stored concrete constraints the query did not specify are qualified leads.
+    qualified = bool(unknown_for_query or unqueried_constraint)
+    if qualified:
+        score = 0.6
+        reason = "qualified lead: missing " + ",".join([*unknown_for_query, *unqueried_constraint])
+    elif broad_used:
+        score = 0.9
+        reason = "explicit broader scope"
+    else:
+        score = 1.0
+        reason = "exact scope match"
+    return ApplicabilityMatch(
+        applicability=score,
+        included=True,
+        qualified=qualified,
+        matched_dimensions=tuple(matched),
+        missing_dimensions=tuple(missing),
+        mismatch_dimensions=(),
+        reason=reason,
+    )
+
+
+def can_broaden(
+    conn: sqlite3.Connection,
+    session: Any,
+    namespace: str,
+    at: datetime,
+) -> bool:
+    """Return whether the session may declare org-wide or broadened scope.
+
+    Broadening a restricted claim or writing organization-wide policy requires
+    operator authority in the namespace. The default contributor role cannot
+    broaden a restricted claim; reporters may submit a broad preference only
+    through the ordinary review path.
+    """
+    agent_id = str(getattr(session, "agent_id", ""))
+    role = effective_role(conn, agent_id, namespace, at)
+    return role is not None and role_rank(role) >= ROLE_RANK[NamespaceRole.OPERATOR]
 
 
 def _contributor_ids(raw: str | None) -> list[str]:
@@ -334,13 +682,39 @@ class TokenBucketLimiter:
             return False, retry
 
 
+def _publish_phase_c_models() -> None:
+    """Expose Phase C policy models through ``knowlage_mcp.models``.
+
+    The frozen shared model module is owned by persistence; the Phase C
+    additions are attached only when missing so downstream modules and the
+    acceptance suite can import them from either location.
+    """
+    from . import models as _models
+
+    for name, value in (
+        ("Applicability", Applicability),
+        ("ApplicabilityMatch", ApplicabilityMatch),
+        ("ScopeMatch", ScopeMatch),
+    ):
+        if not hasattr(_models, name):
+            setattr(_models, name, value)
+
+
+_publish_phase_c_models()
+
+
 __all__ = [
     "DEFAULT_ROOT_ROLES",
     "PERSONAL_KIND",
     "ROLE_RANK",
+    "Applicability",
+    "ApplicabilityMatch",
+    "ScopeMatch",
     "SlidingWindowLimiter",
     "TokenBucketLimiter",
+    "applicability_from_stored",
     "audit",
+    "can_broaden",
     "can_mentor",
     "can_read",
     "can_review",
@@ -349,7 +723,10 @@ __all__ = [
     "effective_role",
     "family_roots",
     "is_own_family",
+    "match_applicability",
     "namespace_kind",
+    "namespace_kinds",
+    "normalize_dimension",
     "now_from",
     "parse_role",
     "readable_namespaces",
